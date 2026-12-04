@@ -1,0 +1,85 @@
+name: Publish to Orca Cloud
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  PLUGIN_FILE: "orca_gridfinity_studio_any.py"
+  DESCRIPTION_FILE: "orca-cloud.md"
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run plugin self-test
+        run: |
+          python -m pip install --upgrade pip numpy
+          python -m py_compile "$PLUGIN_FILE"
+          python "$PLUGIN_FILE"
+
+      - name: Publish release to Orca Cloud (OIDC)
+        env:
+          PUBLISH_URL: ${{ vars.ORCA_CLOUD_PUBLISH_URL || secrets.ORCA_CLOUD_PUBLISH_URL }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${PUBLISH_URL:-}" ]; then
+            echo "Error: Set repository variable ORCA_CLOUD_PUBLISH_URL from Orca Cloud -> GitHub Publishing (OIDC)." >&2
+            exit 1
+          fi
+
+          python - << 'EOF'
+          import json, os, sys
+
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          version = ref_name[1:] if ref_name.startswith("v") else ref_name
+
+          event_path = os.environ.get("GITHUB_EVENT_PATH", "")
+          changelog = ""
+          if event_path and os.path.isfile(event_path):
+              with open(event_path, "r", encoding="utf-8") as ef:
+                  ev = json.load(ef)
+              changelog = str((ev.get("release") or {}).get("body") or "").strip()[:3900]
+
+          meta_obj = {"version": version}
+          if changelog:
+              meta_obj["changelog"] = changelog
+
+          desc_path = os.environ.get("DESCRIPTION_FILE", "").strip()
+          if desc_path and os.path.isfile(desc_path):
+              with open(desc_path, "r", encoding="utf-8") as df:
+                  desc_text = df.read().strip()
+              if 100 <= len(desc_text) <= 10000:
+                  meta_obj["description"] = desc_text
+                  meta_obj["description_path"] = desc_path
+              else:
+                  print(f"Skipping {desc_path}: length {len(desc_text)} outside 100..10000", file=sys.stderr)
+
+          with open("metadata.json", "w", encoding="utf-8") as mf:
+              json.dump(meta_obj, mf, ensure_ascii=False)
+          EOF
+
+          oidc_token="$(curl -sS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN"             "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=orcacloud" | jq -r .value)"
+
+          status="$(curl -sS -o response.json -w '%{http_code}'             -H "Authorization: Bearer $oidc_token"             -F "metadata=<metadata.json;type=application/json"             -F "files=@$PLUGIN_FILE"             "$PUBLISH_URL")"
+
+          if [ "$status" != "201" ]; then
+            echo "Publish failed with HTTP $status" >&2
+            jq -c '.error // .' response.json >&2 || cat response.json >&2
+            exit 1
+          fi
+
+          jq -c --arg status "$status" '{status: $status, version, level: .security.level}' response.json
