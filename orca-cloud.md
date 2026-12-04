@@ -42,6 +42,11 @@ Most "plugin not showing up" issues happen when a plugin is subscribed on Orca C
 
 ![Drawer Baseplate Auto-Split](https://raw.githubusercontent.com/hdonin/orca-gridfinity-studio/main/img/ogs4.png)
 
+## 🧩 More Plugins by `@sevenlabs3d`
+- **Orca Honeycomb Storage Wall (HSW) Studio:** Modular wall planner for HSW, openGrid (28 mm), Multiboard (25 mm), and IKEA SKÅDIS (40 mm) with Auto-Split, `STL → Wall` converter, and Multicolor `.3MF` Wall Labels ([GitHub](https://github.com/hdonin/orca-hsw-studio)).
+- **Orca AI Optimizer Pro:** Offline 3D geometry physics engine + 6 AI providers (including Local AI `Ollama` / `llama.cpp` / LM Studio), G-code Auditor, Filament Doctor, and Pricing Calculator ([GitHub](https://github.com/hdonin/orca-ai-optimizer-pro)).
+- **Orca Customizer Studio:** 7 offline parametric studios with multicolor PNG/JPG/SVG image importer — Keychains, Signs, Cake Topper 2.0, Cookie Cutters, Paper Embosser, Lightboxes, and 3D QR Plaques ([GitHub](https://github.com/hdonin/orca-customizer-studio)).
+
 ## 🔒 Security & Open Source
 - **Low-risk compliant:** 100% offline pure Python + NumPy, zero network requests, zero external binaries, cross-platform safe on Windows 10/11, macOS, and Linux.
 - **Open source (MIT):** Source code, `LICENSE`, and `SECURITY.md` available at [hdonin/orca-gridfinity-studio](https://github.com/hdonin/orca-gridfinity-studio).
