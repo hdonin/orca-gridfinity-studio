@@ -2282,6 +2282,7 @@ CONFIG_UI_HTML = r"""<!DOCTYPE html>
 body.dark { --bg:#161920; --fg:#f1f5f9; --muted:#94a3b8; --card:#1f242e; --border:#334155; --accent:#3b82f6; }
 *{box-sizing:border-box}
 body{margin:0;padding:16px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--fg);font-size:13px}
+.settings-shell{width:100%;max-width:720px;margin:0 auto}
 h2{margin:0 0 12px;font-size:16px}
 .card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:12px}
 label{display:block;font-weight:600;margin-bottom:4px;font-size:12px}
@@ -2291,6 +2292,7 @@ button{background:var(--accent);color:#fff;border:0;border-radius:8px;padding:8p
 </style>
 </head>
 <body>
+<div class="settings-shell">
 <h2>📦 Orca Gridfinity Studio v__PLUGIN_VERSION__</h2>
 <div class="card">
   <label>UI Language</label>
@@ -2317,6 +2319,7 @@ button{background:var(--accent);color:#fff;border:0;border-radius:8px;padding:8p
   </select>
   <button id="saveBtn">Save Settings</button>
   <div id="status" class="note" style="margin-top:8px"></div>
+</div>
 </div>
 <script>
 const INIT = __INITIAL_CFG_JSON__;
@@ -2381,6 +2384,11 @@ body {
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   background: var(--bg); color: var(--fg); font-size: 12.5px; line-height: 1.4;
 }
+.app-shell {
+  width: 100%;
+  max-width: 1120px;
+  margin: 0 auto;
+}
 .topbar { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px; }
 .brand { font-weight:700; font-size:14px; display:flex; align-items:center; gap:6px; }
 .badge { font-size:10px; padding:2px 6px; border-radius:999px; background:var(--surface2); border:1px solid var(--border); color:var(--muted); }
@@ -2389,7 +2397,7 @@ body {
   padding:4px 7px; border-radius:6px; border:1px solid var(--border);
   background:var(--surface); color:var(--fg); font-size:11px; cursor:pointer;
 }
-.tabs { display:grid; grid-template-columns:repeat(4,1fr); gap:4px; margin-bottom:8px; }
+.tabs { display:grid; grid-template-columns:repeat(auto-fit,minmax(100px,1fr)); gap:4px; margin-bottom:8px; }
 .tab-btn {
   padding:7px 4px; border-radius:8px; border:1px solid var(--border);
   background:var(--surface); color:var(--muted); font-weight:600; font-size:11px;
@@ -2400,7 +2408,7 @@ body {
   background:var(--canvas-bg); border:1px solid var(--border); border-radius:10px;
   padding:6px; margin-bottom:8px; position:relative;
 }
-#previewCanvas { width:100%; height:185px; display:block; border-radius:6px; }
+#previewCanvas { width:100%; height:clamp(185px, 24vh, 240px); display:block; border-radius:6px; }
 .preview-meta {
   display:flex; justify-content:space-between; align-items:center;
   font-size:11px; color:var(--muted); margin-top:4px; padding:0 2px;
@@ -2452,6 +2460,7 @@ input[type="range"] { width:100%; }
 </style>
 </head>
 <body>
+<div class="app-shell">
 <div class="topbar">
   <div class="brand">📦 Gridfinity Studio <span class="badge">v__PLUGIN_VERSION__</span></div>
   <div class="top-controls">
@@ -2645,6 +2654,7 @@ input[type="range"] { width:100%; }
 </div>
 <div id="statusBar" class="status-bar">Ready · 100% offline pure Python + NumPy engine.</div>
 
+</div>
 <script>
 const INIT_STATE = __INIT_STATE_JSON__;
 
@@ -3030,10 +3040,25 @@ function extractContourFromImage(img, bgCutPctOverride, invOverride) {
   return pts.length >= 4 ? pts.map(p => [Number(p[0].toFixed(4)), Number(p[1].toFixed(4))]) : null;
 }
 
+function syncPreviewCanvas(cv) {
+  const rect = cv.getBoundingClientRect();
+  const cssW = Math.max(240, Math.round(rect.width || cv.clientWidth || 380));
+  const cssH = Math.max(160, Math.round(rect.height || cv.clientHeight || 185));
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const targetW = Math.round(cssW * dpr);
+  const targetH = Math.round(cssH * dpr);
+  if (cv.width !== targetW || cv.height !== targetH) {
+    cv.width = targetW;
+    cv.height = targetH;
+  }
+  const ctx = cv.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { ctx, W: cssW, H: cssH };
+}
+
 function drawPreview() {
   const cv = document.getElementById("previewCanvas");
-  const ctx = cv.getContext("2d");
-  const W = cv.width, H = cv.height;
+  const { ctx, W, H } = syncPreviewCanvas(cv);
   ctx.clearRect(0, 0, W, H);
   const dark = document.body.classList.contains("dark");
   const fg = dark ? "#e2e8f0" : "#1e293b";
@@ -3593,6 +3618,18 @@ document.getElementById("btnLoadStl").onclick = () => {
   if (INIT_STATE.bed_w_mm) document.getElementById("bp_bw").value = INIT_STATE.bed_w_mm;
   if (INIT_STATE.bed_d_mm) document.getElementById("bp_bd").value = INIT_STATE.bed_d_mm;
   document.getElementById("customPitch").value = currentPitch;
+  let _resizeTimer = null;
+  const _onResize = () => {
+    clearTimeout(_resizeTimer);
+    _resizeTimer = setTimeout(drawPreview, 40);
+  };
+  window.addEventListener("resize", _onResize);
+  if (typeof ResizeObserver !== "undefined") {
+    const _cv = document.getElementById("previewCanvas");
+    if (_cv && _cv.parentElement) {
+      new ResizeObserver(_onResize).observe(_cv.parentElement);
+    }
+  }
   drawPreview();
 })();
 </script>
