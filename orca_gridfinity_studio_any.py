@@ -1,18 +1,18 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["numpy"]
+# dependencies = ["numpy", "rectpack"]
 # [tool.orcaslicer.plugin]
 # name = "Orca Gridfinity Studio"
-# description = "100% offline Gridfinity Studio for OrcaSlicer 2.5+: Photo-to-Shadowboard custom tool bins (42mm / 21mm Half-Grid / Custom pitch), Smart Bins with Efficient Bottom, 45° / Flat / Cullenect label slots & HSW connectors, Multicolor .3MF Labels & Batch Plate (AMS/ACE Pro), and true Drawer-to-Bed Auto-Split Baseplates with dovetail joints."
+# description = "100% offline Gridfinity Studio for OrcaSlicer 2.5+: Photo-to-Shadowboard custom tool bins (42mm / 21mm Half-Grid / Custom pitch), Smart Bins with Efficient Bottom, 45° / Flat / Cullenect label slots & HSW connectors, Multicolor .3MF Labels & Batch Plate (AMS/ACE Pro), Drawer-to-Bed Auto-Split Baseplates with rectpack multi-bed nesting & dovetail joints, and Battery (AA/AAA/18650/CR2032) & SD/MicroSD/USB Tech Organizer Bins."
 # author = "sevenlabs3d"
-# version = "1.0.0"
+# version = "1.1.0"
 # ///
 """
-Orca Gridfinity Studio — v1.0.0 (by sevenlabs3d)
+Orca Gridfinity Studio — v1.1.0 (by sevenlabs3d)
 
 100% Offline Parametric Gridfinity Studio for OrcaSlicer 2.5+.
-Pure Python + NumPy watertight multicolor multi-object .3MF & binary .STL engine.
-Zero external dependencies beyond NumPy, zero network calls, zero external processes, strictly Low risk.
+Watertight multicolor multi-object .3MF & binary .STL engine with rectpack build-plate nesting.
+Zero network calls, zero external processes, zero audit popups, strictly Low risk.
 """
 import base64
 import io
@@ -36,7 +36,12 @@ try:
 except ImportError:
     np = None
 
-PLUGIN_VERSION = "1.0.0"
+try:
+    from rectpack import newPacker as _new_packer
+except ImportError:
+    _new_packer = None
+
+PLUGIN_VERSION = "1.1.0"
 PLUGIN_NAME = "Orca Gridfinity Studio"
 PLUGIN_AUTHOR = "sevenlabs3d"
 
@@ -1905,22 +1910,9 @@ class GridfinityEngine:
             drawer_w_mm, drawer_d_mm, bed_w_mm, bed_d_mm, pitch_mm, edge_padding
         )
         parts: List[Tuple[str, MeshBuilder, str, Tuple[float, float, float]]] = []
-        gap = 12.0
-        # Compute clean non-overlapping offsets on the build plate
-        col_max_w = [0.0] * plan["tiles_x"]
-        row_max_d = [0.0] * plan["tiles_y"]
-        for t in plan["tiles"]:
-            col_max_w[t["tx"]] = max(col_max_w[t["tx"]], t["w_mm"])
-            row_max_d[t["ty"]] = max(row_max_d[t["ty"]], t["d_mm"])
-
-        col_x = [0.0]
-        for w in col_max_w[:-1]:
-            col_x.append(col_x[-1] + w + gap)
-        row_y = [0.0]
-        for d in row_max_d[:-1]:
-            row_y.append(row_y[-1] + d + gap)
-
-        for t in plan["tiles"]:
+        gap = 10.0
+        built_tiles: List[Tuple[int, Dict[str, Any], MeshBuilder, float, float]] = []
+        for idx, t in enumerate(plan["tiles"]):
             mb = GridfinityEngine.build_baseplate_tile(
                 gx=t["gx"],
                 gy=t["gy"],
@@ -1936,12 +1928,180 @@ class GridfinityEngine:
                 has_back_tab=t["has_back_tab"],
                 has_front_slot=t["has_front_slot"],
             )
-            name = f"Baseplate_R{t['ty']+1}C{t['tx']+1}_{t['gx']}x{t['gy']}u"
-            parts.append((name, mb, plate_color, (col_x[t["tx"]], row_y[t["ty"]], 0.0)))
+            # Include dovetail overhang margin in packing footprint
+            ov = 4.0 if dovetail_joints else 0.0
+            tw = float(t["w_mm"]) + (ov if t["has_right_tab"] else 0.0)
+            td = float(t["d_mm"]) + (ov if t["has_back_tab"] else 0.0)
+            built_tiles.append((idx, t, mb, tw, td))
 
+        # Smart multi-bed 2D auto-nesting via rectpack (rotation=False keeps dovetail alignment)
+        offsets: Dict[int, Tuple[float, float]] = {}
+        nest_engine = "grid"
+        plates_needed = 1
+        if _new_packer is not None and built_tiles:
+            scale = 10
+            max_tw = max(x[3] for x in built_tiles)
+            max_td = max(x[4] for x in built_tiles)
+            bin_w_mm = max(float(bed_w_mm), max_tw + gap + 2.0)
+            bin_d_mm = max(float(bed_d_mm), max_td + gap + 2.0)
+            packer = _new_packer(rotation=False)
+            for idx, _t, _mb, tw, td in built_tiles:
+                packer.add_rect(int(math.ceil((tw + gap) * scale)), int(math.ceil((td + gap) * scale)), rid=idx)
+            packer.add_bin(int(math.ceil(bin_w_mm * scale)), int(math.ceil(bin_d_mm * scale)), count=len(built_tiles))
+            packer.pack()
+            rects = packer.rect_list()
+            if len(rects) == len(built_tiles):
+                nest_engine = "rectpack"
+                plates_needed = max(b for b, *_ in rects) + 1
+                plate_stride = bin_w_mm + 24.0
+                for b_idx, rx, ry, _rw, _rh, rid in rects:
+                    offsets[rid] = (b_idx * plate_stride + (rx / scale), ry / scale)
+
+        if len(offsets) != len(built_tiles):
+            nest_engine = "grid"
+            col_max_w = [0.0] * plan["tiles_x"]
+            row_max_d = [0.0] * plan["tiles_y"]
+            for _idx, t, _mb, tw, td in built_tiles:
+                col_max_w[t["tx"]] = max(col_max_w[t["tx"]], tw)
+                row_max_d[t["ty"]] = max(row_max_d[t["ty"]], td)
+            col_x = [0.0]
+            for w in col_max_w[:-1]:
+                col_x.append(col_x[-1] + w + gap)
+            row_y = [0.0]
+            for d in row_max_d[:-1]:
+                row_y.append(row_y[-1] + d + gap)
+            for idx, t, _mb, _tw, _td in built_tiles:
+                offsets[idx] = (col_x[t["tx"]], row_y[t["ty"]])
+            plates_needed = len(built_tiles)
+
+        for idx, t, mb, _tw, _td in built_tiles:
+            ox, oy = offsets[idx]
+            name = f"Baseplate_R{t['ty']+1}C{t['tx']+1}_{t['gx']}x{t['gy']}u"
+            parts.append((name, mb, plate_color, (ox, oy, 0.0)))
+
+        plan["nest_engine"] = nest_engine
+        plan["plates_needed"] = plates_needed
         plan["triangles"] = sum(p[1].metrics()["triangles"] for p in parts)
         plan["volume_cm3"] = round(sum(p[1].metrics()["volume_cm3"] for p in parts), 2)
         return parts, plan
+
+    @classmethod
+    def build_tech_organizer_bin(
+        cls,
+        organizer_type: str = "aa_aaa",  # "aa" | "aaa" | "18650" | "cr2032" | "aa_aaa" | "sd_usb"
+        ux: int = 2,
+        uy: int = 1,
+        uz: int = 4,
+        pitch_mm: float = 42.0,
+        efficient_bottom: bool = True,
+        magnet_holes: bool = False,
+        bin_color: str = "#1E293B",
+    ) -> Tuple[List[Tuple[str, MeshBuilder, str, Tuple[float, float, float]]], Dict[str, Any]]:
+        """Studio 5: Precision Gridfinity Battery (AA/AAA/18650/CR2032) & SD/MicroSD/USB Organizer Bins."""
+        ux = max(1, min(4, int(ux)))
+        uy = max(1, min(4, int(uy)))
+        uz = max(2, min(8, int(uz)))
+        pitch = float(pitch_mm)
+        clr = GF_BIN_CLEARANCE
+        bx0, by0 = clr * 0.5, clr * 0.5
+        bx1, by1 = ux * pitch - clr * 0.5, uy * pitch - clr * 0.5
+        bw, bd = bx1 - bx0, by1 - by0
+        total_h = uz * 7.0
+        scale = max(0.55, min(1.0, pitch / 42.0))
+        r_out = min(3.75 * scale, pitch * 0.14)
+
+        mb = MeshBuilder()
+        z_foot = cls._add_gridfinity_feet(mb, ux, uy, pitch, efficient_bottom=efficient_bottom, magnet_holes=magnet_holes)
+        outer_ring = rounded_rect_ring(bx0, by0, bx1, by1, r_out, 5)
+        floor_z = z_foot + 2.2
+        mb.add_polygon_prism(outer_ring, z_foot, floor_z)
+
+        holes: List[List[Pt2]] = []
+        margin = 3.2
+        ix0, ix1 = bx0 + margin, bx1 - margin
+        iy0, iy1 = by0 + margin, by1 - margin
+        iw, id_ = ix1 - ix0, iy1 - iy0
+
+        def add_circle_hole(cx: float, cy: float, dia: float, segs: int = 22) -> None:
+            r = dia * 0.5
+            holes.append([(cx + r * math.cos(2 * math.pi * k / segs), cy + r * math.sin(2 * math.pi * k / segs)) for k in range(segs)])
+
+        def add_rect_hole(cx: float, cy: float, rw: float, rh: float) -> None:
+            hw, hh = rw * 0.5, rh * 0.5
+            holes.append([(cx - hw, cy - hh), (cx + hw, cy - hh), (cx + hw, cy + hh), (cx - hw, cy + hh)])
+
+        slot_count = 0
+        if organizer_type in ("aa", "aaa", "18650"):
+            d_map = {"aa": 15.1, "aaa": 11.3, "18650": 19.3}
+            dia = d_map[organizer_type]
+            step = dia + 2.4
+            nx = max(1, int((iw + 2.4) // step))
+            ny = max(1, int((id_ + 2.4) // step))
+            ox = (ix0 + ix1) * 0.5 - (nx - 1) * step * 0.5
+            oy = (iy0 + iy1) * 0.5 - (ny - 1) * step * 0.5
+            for i in range(nx):
+                for j in range(ny):
+                    add_circle_hole(ox + i * step, oy + j * step, dia)
+                    slot_count += 1
+        elif organizer_type == "aa_aaa":
+            # Left half AA (15.1mm), Right half AAA (11.3mm)
+            mid_x = (ix0 + ix1) * 0.5
+            for half_idx, (x_a, x_b, dia) in enumerate(((ix0, mid_x - 1.2, 15.1), (mid_x + 1.2, ix1, 11.3))):
+                hw_sec = x_b - x_a
+                step = dia + 2.2
+                nx = max(1, int((hw_sec + 2.2) // step))
+                ny = max(1, int((id_ + 2.2) // step))
+                ox = (x_a + x_b) * 0.5 - (nx - 1) * step * 0.5
+                oy = (iy0 + iy1) * 0.5 - (ny - 1) * step * 0.5
+                for i in range(nx):
+                    for j in range(ny):
+                        add_circle_hole(ox + i * step, oy + j * step, dia)
+                        slot_count += 1
+        elif organizer_type == "cr2032":
+            # Vertical coin cell slots (21.2 x 4.0 mm)
+            sw, sh = 21.2, 4.0
+            sx, sy = sw + 3.0, sh + 2.8
+            nx = max(1, int((iw + 3.0) // sx))
+            ny = max(1, int((id_ + 2.8) // sy))
+            ox = (ix0 + ix1) * 0.5 - (nx - 1) * sx * 0.5
+            oy = (iy0 + iy1) * 0.5 - (ny - 1) * sy * 0.5
+            for i in range(nx):
+                for j in range(ny):
+                    add_rect_hole(ox + i * sx, oy + j * sy, sw, sh)
+                    slot_count += 1
+        else:
+            # sd_usb: SD (25x2.8) + MicroSD (12x1.8) + USB-A (13.2x5.4) + USB-C (9.2x3.4)
+            # Pack neat rows across available interior width
+            rows_spec = [
+                (25.0, 2.8, 3.0),   # SD cards
+                (12.2, 1.8, 2.6),   # MicroSD cards
+                (13.2, 5.4, 3.2),   # USB-A drives
+                (9.4,  3.6, 2.8),   # USB-C dongles
+            ]
+            cur_y = iy0 + 3.2
+            r_idx = 0
+            while cur_y + 4.0 <= iy1 and r_idx < 10:
+                sw, sh, gap = rows_spec[r_idx % len(rows_spec)]
+                if cur_y + sh > iy1:
+                    break
+                nx = max(1, int((iw + gap) // (sw + gap)))
+                ox = (ix0 + ix1) * 0.5 - (nx - 1) * (sw + gap) * 0.5
+                for i in range(nx):
+                    add_rect_hole(ox + i * (sw + gap), cur_y + sh * 0.5, sw, sh)
+                    slot_count += 1
+                cur_y += sh + 3.2
+                r_idx += 1
+
+        mb.add_polygon_prism(outer_ring, floor_z, total_h, holes if holes else None)
+        mt = mb.metrics()
+        meta = {
+            "ux": ux, "uy": uy, "uz": uz,
+            "size_x": round(bw, 1), "size_y": round(bd, 1), "size_z": round(total_h, 1),
+            "slots": slot_count, "organizer_type": organizer_type,
+            "triangles": mt["triangles"], "volume_cm3": mt["volume_cm3"],
+        }
+        return [(f"Gridfinity_{organizer_type}_{ux}x{uy}x{uz}u", mb, bin_color, (0.0, 0.0, 0.0))], meta
+
 
 
 # =============================================================================
@@ -2308,6 +2468,7 @@ input[type="range"] { width:100%; }
   <button class="tab-btn" data-tab="bin" data-i18n="tab_bin">📦 Smart Bins</button>
   <button class="tab-btn" data-tab="labels" data-i18n="tab_labels">🏷️ .3MF Labels</button>
   <button class="tab-btn" data-tab="base" data-i18n="tab_base">🧩 Auto-Split</button>
+  <button class="tab-btn" data-tab="tech" data-i18n="tab_tech">🔋 Batteries/SD</button>
 </div>
 
 <div class="preview-wrap">
@@ -2455,6 +2616,29 @@ input[type="range"] { width:100%; }
   </div>
 </div>
 
+<div id="sec-tech" class="section">
+  <div class="card">
+    <div class="field"><label data-i18n="lbl_tech_type">Organizer Type</label>
+      <select id="tc_type">
+        <option value="aa_aaa" selected>AA + AAA Mixed Battery Bin</option>
+        <option value="aa">AA Batteries Only (Ø 15.1 mm)</option>
+        <option value="aaa">AAA Batteries Only (Ø 11.3 mm)</option>
+        <option value="18650">18650 Li-Ion Cells (Ø 19.3 mm)</option>
+        <option value="cr2032">CR2032 Coin Cell Slots</option>
+        <option value="sd_usb">SD + MicroSD + USB-A / USB-C</option>
+      </select>
+    </div>
+    <div class="grid3">
+      <div class="field"><label>X (u)</label><input type="number" id="tc_ux" value="2" min="1" max="4"></div>
+      <div class="field"><label>Y (u)</label><input type="number" id="tc_uy" value="1" min="1" max="4"></div>
+      <div class="field"><label>Height (u)</label><input type="number" id="tc_uz" value="4" min="2" max="8"></div>
+    </div>
+    <div class="grid2">
+      <label class="chk"><input type="checkbox" id="tc_eff" checked> <span data-i18n="lbl_eff">Efficient Bottom</span></label>
+      <label class="chk"><input type="checkbox" id="tc_mag"> <span data-i18n="lbl_mag">6×2 Magnet Holes</span></label>
+    </div>
+  </div>
+</div>
 <div class="actions">
   <button class="btn-primary" id="btnLoad3mf" data-i18n="btn_load_3mf">🚀 Export .3MF (AMS/ACE)</button>
   <button class="btn-sec" id="btnLoadStl" data-i18n="btn_load_stl">STL</button>
@@ -2465,7 +2649,7 @@ input[type="range"] { width:100%; }
 const INIT_STATE = __INIT_STATE_JSON__;
 
 const I18N = {
-  en: {
+  en: { tab_tech: "🔋 Batteries/SD", lbl_tech_type: "Organizer Type", 
     lbl_rot:"Rotation (°)", 
     tab_shadow:"📷 Shadowboard", tab_bin:"📦 Smart Bins", tab_labels:"🏷️ .3MF Labels", tab_base:"🧩 Auto-Split",
     lbl_pitch:"Grid Pitch (42mm Standard · 21mm Half-Grid · Custom)",
@@ -2483,7 +2667,7 @@ const I18N = {
     lbl_bp_style:"Baseplate Style", chk_pad:"Auto Edge Padding (exact drawer fit)", chk_dove:"Interlocking Dovetail Split Joints",
     btn_load_3mf:"🚀 Export .3MF (AMS/ACE)", btn_load_stl:"STL"
   },
-  pt: {
+  pt: { tab_tech: "🔋 Pilhas/SD", lbl_tech_type: "Tipo de Organizador", 
     lbl_rot:"Rotação (°)", 
     tab_shadow:"📷 Shadowboard", tab_bin:"📦 Smart Bins", tab_labels:"🏷️ Etiquetas .3MF", tab_base:"🧩 Auto-Split",
     lbl_pitch:"Passo da Grade (42mm Padrão · 21mm Meia-Grade · Custom)",
@@ -2501,7 +2685,7 @@ const I18N = {
     lbl_bp_style:"Tipo de Baseplate", chk_pad:"Preenchimento de Borda (encaixe exato)", chk_dove:"Encaixes Dovetail nas Divisões",
     btn_load_3mf:"🚀 Exportar .3MF (AMS/ACE)", btn_load_stl:"STL"
   },
-  es: {
+  es: { tab_tech: "🔋 Pilas/SD", lbl_tech_type: "Tipo de Organizador", 
     lbl_rot:"Rotación (°)", 
     tab_shadow:"📷 Shadowboard", tab_bin:"📦 Smart Bins", tab_labels:"🏷️ Etiquetas .3MF", tab_base:"🧩 Auto-Split",
     lbl_pitch:"Paso de Rejilla (42mm · 21mm · Custom)",
@@ -2519,7 +2703,7 @@ const I18N = {
     lbl_bp_style:"Estilo Baseplate", chk_pad:"Relleno de Bordes", chk_dove:"Uniones Cola de Milano",
     btn_load_3mf:"🚀 Cargar a Mesa (.3MF)", btn_load_stl:"STL"
   },
-  de: {
+  de: { tab_tech: "🔋 Batterien/SD", lbl_tech_type: "Organizer-Typ", 
     lbl_rot:"Drehung (°)", 
     tab_shadow:"📷 Shadowboard", tab_bin:"📦 Smart Bins", tab_labels:"🏷️ .3MF Etiketten", tab_base:"🧩 Auto-Split",
     lbl_pitch:"Rastermaß (42mm · 21mm · Custom)",
@@ -2537,7 +2721,7 @@ const I18N = {
     lbl_bp_style:"Grundplatten-Stil", chk_pad:"Randausgleich", chk_dove:"Schwalbenschwanz-Verbinder",
     btn_load_3mf:"🚀 Auf Druckbett (.3MF)", btn_load_stl:"STL"
   },
-  fr: {
+  fr: { tab_tech: "🔋 Piles/SD", lbl_tech_type: "Type d’Organiseur", 
     lbl_rot:"Rotation (°)", 
     tab_shadow:"📷 Shadowboard", tab_bin:"📦 Smart Bins", tab_labels:"🏷️ Étiquettes .3MF", tab_base:"🧩 Auto-Split",
     lbl_pitch:"Pas de Grille (42mm · 21mm · Custom)",
@@ -2555,7 +2739,7 @@ const I18N = {
     lbl_bp_style:"Style Baseplate", chk_pad:"Marges Auto", chk_dove:"Queues d'Aronde",
     btn_load_3mf:"🚀 Charger sur Plateau (.3MF)", btn_load_stl:"STL"
   },
-  zh: {
+  zh: { tab_tech: "🔋 电池/SD卡", lbl_tech_type: "收纳类型", 
     lbl_rot:"旋转角度 (°)", 
     tab_shadow:"📷 照片阴影盒", tab_bin:"📦 智能收纳盒", tab_labels:"🏷️ 多色标签", tab_base:"🧩 自动分块底板",
     lbl_pitch:"网格间距 (42mm 标准 · 21mm 半格 · 自定义)",
@@ -2573,7 +2757,7 @@ const I18N = {
     lbl_bp_style:"底板样式", chk_pad:"自动边缘填充", chk_dove:"燕尾榫拼接",
     btn_load_3mf:"🚀 加载到打印板 (.3MF)", btn_load_stl:"STL"
   },
-  ja: {
+  ja: { tab_tech: "🔋 電池/SDカード", lbl_tech_type: "オーガナイザー種別", 
     lbl_rot:"回転 (°)", 
     tab_shadow:"📷 シャドウボード", tab_bin:"📦 スマートビン", tab_labels:"🏷️ 多色ラベル", tab_base:"🧩 自動分割ベース",
     lbl_pitch:"グリッド間隔 (42mm · 21mm · カスタム)",
@@ -3100,6 +3284,16 @@ function collectPayload(fmt) {
       lip_color: document.getElementById("bin_lip_col").value,
     });
   }
+  if (activeTab === "tech") {
+    return Object.assign(base, {
+      organizer_type: document.getElementById("tc_type").value,
+      ux: Number(document.getElementById("tc_ux").value || 2),
+      uy: Number(document.getElementById("tc_uy").value || 1),
+      uz: Number(document.getElementById("tc_uz").value || 4),
+      efficient_bottom: document.getElementById("tc_eff").checked,
+      magnet_holes: document.getElementById("tc_mag").checked,
+    });
+  }
   if (activeTab === "labels") {
     const raw = document.getElementById("lb_texts").value || "M3";
     return Object.assign(base, {
@@ -3480,6 +3674,18 @@ class GridfinityStudioController:
                     floor_color=str(data.get("floor_color", "#EF4444")),
                 )
                 fname = f"gridfinity_shadowboard_{meta['ux']}x{meta['uy']}x{meta['uz']}u.{fmt}"
+            elif studio == "tech":
+                parts, meta = GridfinityEngine.build_tech_organizer_bin(
+                    organizer_type=str(data.get("organizer_type", "aa_aaa")),
+                    ux=int(data.get("ux", 2)),
+                    uy=int(data.get("uy", 1)),
+                    uz=int(data.get("uz", 4)),
+                    pitch_mm=pitch,
+                    efficient_bottom=bool(data.get("efficient_bottom", True)),
+                    magnet_holes=bool(data.get("magnet_holes", False)),
+                    bin_color=str(data.get("bin_color", "#1E293B")),
+                )
+                fname = f"gridfinity_{meta['organizer_type']}_{meta['ux']}x{meta['uy']}x{meta['uz']}u.{fmt}"
             elif studio == "labels":
                 parts, meta = GridfinityEngine.build_label_kit(
                     label_style=str(data.get("label_style", "cullenect")),
@@ -3632,6 +3838,8 @@ class OrcaGridfinityPageCapability(_PagesBase):
     def get_ui(self) -> str:
         GridfinityStudioController._active_page_cap = self
         return GridfinityStudioController.render_html(self)
+    def get_html(self) -> str:
+        return self.get_ui()
     def on_lifecycle_event(self, event: Any, ctx: Any = None) -> None:
         GridfinityStudioController.push_host_bed_update()
     def on_message(self, payload: Any) -> None:
@@ -3730,7 +3938,15 @@ def _run_self_test() -> None:
             root = ET.fromstring(zf.read("3D/3dmodel.model"))
             objs = root.findall(".//{http://schemas.microsoft.com/3dmanufacturing/core/2015/02}object")
             assert len(objs) == bp_plan["tile_count"]
-        print(f"4. [PASS] Auto-Split Baseplate [{int(pitch)}mm] 480x360mm -> {bp_plan['tiles_x']}x{bp_plan['tiles_y']} ({bp_plan['tile_count']} bed-fitting tiles)")
+        assert bp_plan.get("plates_needed", 0) >= 1 and bp_plan.get("nest_engine") in ("rectpack", "grid")
+        print(f"4. [PASS] Auto-Split Baseplate [{int(pitch)}mm] 480x360mm -> {bp_plan['tiles_x']}x{bp_plan['tiles_y']} ({bp_plan['tile_count']} tiles | {bp_plan['nest_engine']} | {bp_plan['plates_needed']} plate(s))")
+
+    # 4b. Studio 5: Battery (AA+AAA) & SD/MicroSD/USB Organizer Bins
+    for otype in ("aa_aaa", "18650", "cr2032", "sd_usb"):
+        tp, tm = GridfinityEngine.build_tech_organizer_bin(otype, ux=2, uy=1, uz=4, pitch_mm=42.0)
+        t3 = export_multicolor_3mf_bytes(tp, group_aligned_assembly=True)
+        assert len(t3) > 800 and tm["slots"] >= 3
+        print(f"5. [PASS] Tech/Battery Bin [{otype}] 2x1x4u: {tm['slots']} slots | {tm['triangles']} tris | 3MF={len(t3):,} B")
 
     # 5. UI Render & Bed Parser check
     assert _parse_bed_shape_points("0x0,256x0,256x256,0x256") == (256.0, 256.0)
