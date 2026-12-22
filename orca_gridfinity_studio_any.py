@@ -5,10 +5,10 @@
 # name = "Orca Gridfinity Studio"
 # description = "100% offline Gridfinity Studio for OrcaSlicer 2.5+: Photo-to-Shadowboard custom tool bins (42mm / 21mm Half-Grid / Custom pitch), Smart Bins with Efficient Bottom, 45° / Flat / Cullenect label slots & HSW connectors, Multicolor .3MF Labels & Batch Plate (AMS/ACE Pro), Drawer-to-Bed Auto-Split Baseplates with rectpack multi-bed nesting & dovetail joints, and Battery (AA/AAA/18650/CR2032) & SD/MicroSD/USB Tech Organizer Bins."
 # author = "sevenlabs3d"
-# version = "1.1.0"
+# version = "1.2.0"
 # ///
 """
-Orca Gridfinity Studio — v1.1.0 (by sevenlabs3d)
+Orca Gridfinity Studio — v1.2.0 (by sevenlabs3d)
 
 100% Offline Parametric Gridfinity Studio for OrcaSlicer 2.5+.
 Watertight multicolor multi-object .3MF & binary .STL engine with rectpack build-plate nesting.
@@ -23,6 +23,9 @@ import re
 import struct
 import tempfile
 import time
+import copy  # noqa: F401 (preload for audit-hook-free runtime)
+import encodings.cp437  # noqa: F401 (preload for audit-hook-free ZIP/3MF)
+import xml.etree.ElementTree  # noqa: F401 (preload for audit-hook-free XML)
 import zipfile
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -41,7 +44,7 @@ try:
 except ImportError:
     _new_packer = None
 
-PLUGIN_VERSION = "1.1.0"
+PLUGIN_VERSION = "1.2.0"
 PLUGIN_NAME = "Orca Gridfinity Studio"
 PLUGIN_AUTHOR = "sevenlabs3d"
 
@@ -609,7 +612,7 @@ class MeshBuilder:
             "volume_cm3": round(vol_mm3 / 1000.0, 2),
         }
 
-    def to_binary_stl_bytes(self, header_label: str = "Orca Gridfinity Studio v1.0.0") -> bytes:
+    def to_binary_stl_bytes(self, header_label: str = "Orca Gridfinity Studio v{PLUGIN_VERSION}") -> bytes:
         tris = self.build_array()
         n = int(len(tris))
         hdr = header_label.encode("ascii", errors="ignore")[:80].ljust(80, b"\x00")
@@ -642,6 +645,99 @@ def _normalize_hex_color(hex_str: str, fallback: str = "#3B82F6") -> str:
     if re.fullmatch(r"#[0-9A-F]{6}", s):
         return s
     return fallback
+
+
+def _build_live_project_settings(clean_pal: Sequence[str]) -> Optional[str]:
+    if not orca or not hasattr(orca, "host"):
+        return None
+    try:
+        bundle = orca.host.preset_bundle()
+        if bundle is None:
+            return None
+        n_col = max(1, len(clean_pal))
+        fil_names = list(bundle.current_filament_preset_names() or [])
+        orig_fil_n = len(fil_names)
+        target_n = max(orig_fil_n, n_col)
+        _PER_FIL_PREFIXES = (
+            "filament_", "hot_plate_", "cool_plate_", "eng_plate_", "textured_plate_",
+            "nozzle_temperature", "fan_", "overhang_fan_", "close_fan_", "full_fan_",
+            "slow_down_", "reduce_fan_", "additional_cooling_", "pressure_advance",
+            "enable_pressure_advance", "activate_air_filtration", "during_print_exhaust_",
+            "complete_print_exhaust_", "chamber_temperature", "default_filament_",
+            "compatible_printers", "supertack_plate_",
+        )
+        _PER_FIL_EXACT = ("temperature_vitrification", "required_nozzle_HRC")
+        def _is_per_fil(key: str) -> bool:
+            return key.startswith(_PER_FIL_PREFIXES) or key in _PER_FIL_EXACT
+        def _pad_str_vec(s: str, cur_n: int, want_n: int) -> str:
+            if want_n <= cur_n or cur_n <= 0:
+                return s
+            for sep in (";", ","):
+                parts = s.split(sep)
+                if len(parts) == cur_n:
+                    return sep.join(parts + [parts[-1]] * (want_n - cur_n))
+            return s
+        cfg: Dict[str, Any] = {}
+        for k in (bundle.full_config_keys() or []):
+            try:
+                v = bundle.full_config_value(k)
+            except Exception:
+                continue
+            if v is None:
+                continue
+            if isinstance(v, (list, tuple)):
+                lst = [str(x) for x in v]
+                if orig_fil_n > 0 and len(lst) == orig_fil_n and _is_per_fil(k):
+                    lst = lst + [lst[-1]] * max(0, target_n - len(lst))
+                cfg[k] = lst
+            elif isinstance(v, bool):
+                cfg[k] = "1" if v else "0"
+            else:
+                sv = str(v)
+                if target_n > orig_fil_n > 0 and _is_per_fil(k):
+                    sv = _pad_str_vec(sv, orig_fil_n, target_n)
+                cfg[k] = sv
+        if not cfg:
+            return None
+        try:
+            prn = bundle.current_printer_preset()
+            if prn and getattr(prn, "name", ""):
+                cfg["printer_settings_id"] = str(prn.name)
+        except Exception:
+            pass
+        try:
+            proc = bundle.current_process_preset()
+            if proc and getattr(proc, "name", ""):
+                cfg["print_settings_id"] = str(proc.name)
+        except Exception:
+            pass
+        if fil_names:
+            cfg["filament_settings_id"] = fil_names + [fil_names[-1]] * max(0, target_n - len(fil_names))
+        orig_cols_raw = cfg.get("filament_colour", "")
+        if isinstance(orig_cols_raw, list):
+            orig_cols = [str(x) for x in orig_cols_raw]
+        else:
+            s_cols = str(orig_cols_raw or "")
+            orig_cols = s_cols.split(";") if ";" in s_cols else (s_cols.split(",") if "," in s_cols else ([s_cols] if s_cols else []))
+        final_cols = [c[:7] for c in clean_pal]
+        while len(final_cols) < target_n:
+            idx = len(final_cols)
+            final_cols.append(orig_cols[idx] if idx < len(orig_cols) and orig_cols[idx].startswith("#") else "#FFFFFF")
+        cfg["filament_colour"] = final_cols
+        if "filament_multi_colour" in cfg:
+            cfg["filament_multi_colour"] = ";".join(final_cols)
+        ft_raw = cfg.get("filament_type", "")
+        if isinstance(ft_raw, list):
+            ft = [str(x) for x in ft_raw]
+        else:
+            s_ft = str(ft_raw or "")
+            ft = [x for x in (s_ft.split(";") if ";" in s_ft else s_ft.split(",")) if x]
+        if not ft:
+            ft = ["PLA"]
+        cfg["filament_type"] = (ft + [ft[-1]] * max(0, target_n - len(ft)))[:target_n]
+        return json.dumps(cfg, indent=2)
+    except Exception:
+        return None
 
 
 def export_multicolor_3mf_bytes(
@@ -768,7 +864,7 @@ def export_multicolor_3mf_bytes(
         '<model unit="millimeter" xml:lang="en-US" '
         'xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" '
         'xmlns:m="http://schemas.microsoft.com/3dmanufacturing/material/2015/02">\n'
-        '  <metadata name="Application">Orca Gridfinity Studio v1.0.0</metadata>\n'
+        '  <metadata name="Application">Orca Gridfinity Studio v{PLUGIN_VERSION}</metadata>\n'
         f'  <resources><m:colorgroup id="1">{color_xml}</m:colorgroup>'
         f'{"".join(obj_xml_parts)}</resources>\n'
         f'  <build>{"".join(build_items)}</build>\n'
@@ -811,12 +907,15 @@ def export_multicolor_3mf_bytes(
         + ("\n" + "\n".join(plate_xml_parts) if plate_xml_parts else "")
         + "\n</config>\n"
     )
+    proj_cfg = _build_live_project_settings(palette_hex)
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("[Content_Types].xml", content_types_xml)
         zf.writestr("_rels/.rels", rels_xml)
         zf.writestr("3D/3dmodel.model", model_xml)
         zf.writestr("Metadata/model_settings.config", model_settings_xml)
+        if proj_cfg:
+            zf.writestr("Metadata/project_settings.config", proj_cfg)
     return buf.getvalue()
 
 
@@ -956,6 +1055,24 @@ def _add_stroke_polyline_to_mesh(
         mb.add_polygon_prism(quad, z0, z1)
 
 
+_ACCENT_DECOMP: Dict[str, Tuple[str, str]] = {
+    "Á": ("A", "acute"), "À": ("A", "grave"), "Â": ("A", "circ"), "Ã": ("A", "tilde"), "Ä": ("A", "uml"),
+    "É": ("E", "acute"), "È": ("E", "grave"), "Ê": ("E", "circ"), "Ë": ("E", "uml"),
+    "Í": ("I", "acute"), "Ì": ("I", "grave"), "Î": ("I", "circ"), "Ï": ("I", "uml"),
+    "Ó": ("O", "acute"), "Ò": ("O", "grave"), "Ô": ("O", "circ"), "Õ": ("O", "tilde"), "Ö": ("O", "uml"),
+    "Ú": ("U", "acute"), "Ù": ("U", "grave"), "Û": ("U", "circ"), "Ü": ("U", "uml"),
+    "Ý": ("Y", "acute"), "Ç": ("C", "cedilla"), "Ñ": ("N", "tilde"),
+}
+_DIACRITIC_STROKES: Dict[str, List[List[Pt2]]] = {
+    "acute":   [[(0.30, 1.07), (0.52, 1.25)]],
+    "grave":   [[(0.46, 1.07), (0.24, 1.25)]],
+    "circ":    [[(0.18, 1.07), (0.37, 1.25), (0.56, 1.07)]],
+    "tilde":   [[(0.15, 1.11), (0.29, 1.22), (0.45, 1.10), (0.59, 1.21)]],
+    "uml":     [[(0.21, 1.14), (0.25, 1.18)], [(0.49, 1.14), (0.53, 1.18)]],
+    "cedilla": [[(0.36, 0.00), (0.41, -0.14), (0.25, -0.19)]],
+}
+
+
 def _add_vector_text_to_mesh(
     mb: MeshBuilder,
     text: str,
@@ -969,29 +1086,149 @@ def _add_vector_text_to_mesh(
     s = str(text or "").strip().upper()
     if not s:
         return
-    # Normalize common accented characters for crisp stroke font rendering
-    trans = str.maketrans("ÁÀÂÃÄÉÈÊËÍÌÎÏÓÒÔÕÖÚÙÛÜÇÑ×", "AAAAAEEEEIIIIOOOOOUUUUCN*")
-    s = s.translate(trans)
+    has_acc = any(ch in _ACCENT_DECOMP for ch in s)
     glyph_adv = 0.86
     total_units = max(0.7, len(s) * glyph_adv - 0.18)
-    h = min(char_h, (max_w / total_units) if total_units > 0 else char_h)
-    h = max(2.2, h)
-    stroke_w = max(0.52, h * 0.165)
+    raw_h = min(char_h, (max_w / total_units) if total_units > 0 else char_h)
+    h = max(2.0, raw_h * (0.80 if has_acc else 1.0))
+    stroke_w = max(0.48, h * 0.165)
+    acc_stroke_w = max(0.44, stroke_w * 0.88)
     total_w = total_units * h
     x_cursor = cx - total_w * 0.5
-    y_base = cy - h * 0.5
+    y_base = cy - h * (0.56 if has_acc else 0.50)
 
     for ch in s:
         if ch == " ":
             x_cursor += glyph_adv * h * 0.65
             continue
-        key = "X_MUL" if ch == "*" else ch
+        base_ch = ch
+        diac = ""
+        if ch in _ACCENT_DECOMP:
+            base_ch, diac = _ACCENT_DECOMP[ch]
+        key = "X_MUL" if base_ch in ("*", "×") else base_ch
         strokes = _FONT_STROKES.get(key)
         if strokes:
             for st in strokes:
                 scaled = [(x_cursor + px * h, y_base + py * h) for px, py in st]
                 _add_stroke_polyline_to_mesh(mb, scaled, stroke_w, z0, z1)
+        if diac and diac in _DIACRITIC_STROKES:
+            for st in _DIACRITIC_STROKES[diac]:
+                scaled = [(x_cursor + px * h, y_base + py * h) for px, py in st]
+                _add_stroke_polyline_to_mesh(mb, scaled, acc_stroke_w, z0, z1)
         x_cursor += glyph_adv * h
+
+
+def _add_photo_mask_to_mesh(
+    mb: MeshBuilder,
+    mask: Any,
+    cx: float,
+    cy: float,
+    max_w: float,
+    max_h: float,
+    z0: float,
+    z1: float,
+) -> bool:
+    if not isinstance(mask, dict):
+        return False
+    rows = mask.get("rows")
+    if not isinstance(rows, list) or not rows:
+        return False
+    mh = len(rows)
+    mw = max((len(str(r)) for r in rows), default=0)
+    if mw <= 0 or mh <= 0:
+        return False
+    px_sz = min(max_w / float(mw), max_h / float(mh))
+    if px_sz <= 0.05:
+        return False
+    w_mm = mw * px_sz
+    h_mm = mh * px_sz
+    x0 = cx - w_mm * 0.5
+    y0 = cy - h_mm * 0.5
+    added = False
+    for r_idx, row_str in enumerate(rows):
+        rs = str(row_str)
+        ry0 = y0 + (mh - 1 - r_idx) * px_sz
+        ry1 = ry0 + px_sz + 0.002
+        c = 0
+        n = len(rs)
+        while c < n:
+            if rs[c] == "1":
+                c0 = c
+                while c < n and rs[c] == "1":
+                    c += 1
+                mb.add_box(x0 + c0 * px_sz, ry0, z0, x0 + c * px_sz + 0.002, ry1, z1)
+                added = True
+            else:
+                c += 1
+    return added
+
+
+def _add_front_wall_badge_to_mesh(
+    mb_target: MeshBuilder,
+    bx0: float,
+    bx1: float,
+    by0: float,
+    corner_r: float,
+    z_bot: float,
+    z_top: float,
+    badge_text: str = "",
+    badge_icon: str = "none",
+    badge_photo_mask: Any = None,
+    relief_mm: float = 0.8,
+) -> bool:
+    """Add support-free multicolor raised text/icon/logo relief onto the front vertical wall (y = by0)."""
+    txt = str(badge_text or "").strip()
+    ic = str(badge_icon or "none").strip().lower()
+    has_photo = isinstance(badge_photo_mask, dict) and bool(badge_photo_mask.get("rows"))
+    has_icon = (not has_photo) and (ic in _WORKSHOP_ICONS)
+    if not txt and not has_photo and not has_icon:
+        return False
+    margin_x = max(2.2, corner_r + 1.2)
+    usable_w = (bx1 - bx0) - 2.0 * margin_x
+    usable_h = (z_top - z_bot) - 4.4
+    if usable_w < 10.0 or usable_h < 5.0:
+        return False
+
+    tmp = MeshBuilder()
+    cx_all = 0.5 * (bx0 + bx1)
+    cy_all = 0.5 * (z_bot + z_top)
+    z0_loc = 0.0
+    z1_loc = 0.25 + max(0.45, min(1.4, float(relief_mm)))
+
+    if (has_photo or has_icon) and txt:
+        vis_sz = min(usable_h * 0.78, usable_w * 0.28, 18.0)
+        gap = max(2.0, vis_sz * 0.22)
+        left_x = bx0 + margin_x
+        vis_cx = left_x + vis_sz * 0.5
+        if has_photo:
+            _add_photo_mask_to_mesh(tmp, badge_photo_mask, vis_cx, cy_all, vis_sz, vis_sz, z0_loc, z1_loc)
+        else:
+            _add_workshop_icon_to_mesh(tmp, ic, vis_cx, cy_all, vis_sz, z0_loc, z1_loc)
+        txt_x0 = left_x + vis_sz + gap
+        txt_w = max(8.0, (bx1 - margin_x) - txt_x0)
+        _add_vector_text_to_mesh(tmp, txt, txt_x0 + txt_w * 0.5, cy_all, txt_w, min(usable_h * 0.58, 12.0), z0_loc, z1_loc)
+    elif has_photo:
+        vis_w = min(usable_w * 0.72, usable_h * 1.4)
+        vis_h = min(usable_h * 0.82, 22.0)
+        _add_photo_mask_to_mesh(tmp, badge_photo_mask, cx_all, cy_all, vis_w, vis_h, z0_loc, z1_loc)
+    elif has_icon:
+        vis_sz = min(usable_h * 0.78, usable_w * 0.55, 20.0)
+        _add_workshop_icon_to_mesh(tmp, ic, cx_all, cy_all, vis_sz, z0_loc, z1_loc)
+    else:
+        _add_vector_text_to_mesh(tmp, txt, cx_all, cy_all, usable_w * 0.92, min(usable_h * 0.56, 12.0), z0_loc, z1_loc)
+
+    arr = tmp.build_array()
+    if len(arr) == 0:
+        return False
+    rot = arr.copy()
+    wx = arr[:, :, 0]
+    wy = by0 + 0.25 - arr[:, :, 2]
+    wz = arr[:, :, 1]
+    rot[:, :, 0] = wx
+    rot[:, :, 1] = wy
+    rot[:, :, 2] = wz
+    mb_target.add_triangles(rot)
+    return True
 
 
 def _add_workshop_icon_to_mesh(
@@ -1257,6 +1494,9 @@ class GridfinityEngine:
         bin_color: str = "#1E293B",
         floor_color: str = "#EF4444",
         tools: Optional[Sequence[Dict[str, Any]]] = None,
+        badge_text: str = "",
+        badge_icon: str = "none",
+        badge_photo_mask: Any = None,
     ) -> Tuple[List[Tuple[str, MeshBuilder, str, Tuple[float, float, float]]], Dict[str, Any]]:
         """
         Build a custom Gridfinity Photo-to-Shadowboard bin supporting 1 to 4 tool photos
@@ -1414,11 +1654,16 @@ class GridfinityEngine:
         parts: List[Tuple[str, MeshBuilder, str, Tuple[float, float, float]]] = [
             (f"Shadowboard_Bin_{ux}x{uy}x{uz}", mb_bin, bin_color, (0.0, 0.0, 0.0))
         ]
+        mb_accent = MeshBuilder()
         if multicolor_floor:
-            mb_floor = MeshBuilder()
             for fp in floor_polys:
-                mb_floor.add_polygon_prism(fp, solid_top_z, cav_floor_z)
-            parts.append(("Shadowboard_Contrast_Floor", mb_floor, floor_color, (0.0, 0.0, 0.0)))
+                mb_accent.add_polygon_prism(fp, solid_top_z, cav_floor_z)
+        has_badge = _add_front_wall_badge_to_mesh(
+            mb_accent, bx0, bx1, by0, corner_r, foot_h, body_top_z,
+            badge_text=badge_text, badge_icon=badge_icon, badge_photo_mask=badge_photo_mask,
+        )
+        if multicolor_floor or has_badge:
+            parts.append(("Shadowboard_Contrast_Accent", mb_accent, floor_color, (0.0, 0.0, 0.0)))
 
         m = mb_bin.metrics()
         meta = {
@@ -1458,6 +1703,10 @@ class GridfinityEngine:
         multicolor_lip: bool = False,
         bin_color: str = "#3B82F6",
         lip_color: str = "#FACC15",
+        badge_text: str = "",
+        badge_icon: str = "none",
+        badge_photo_mask: Any = None,
+        badge_color: str = "#FACC15",
     ) -> Tuple[List[Tuple[str, MeshBuilder, str, Tuple[float, float, float]]], Dict[str, Any]]:
         ux = max(1, min(8, int(ux)))
         uy = max(1, min(8, int(uy)))
@@ -1560,6 +1809,13 @@ class GridfinityEngine:
             if stacking_lip:
                 GridfinityEngine._add_stacking_lip(mb_bin, bx0, by0, bx1, by1, body_top_z, wall, corner_r)
             parts.append((f"Gridfinity_Bin_{ux}x{uy}x{uz}", mb_bin, bin_color, (0.0, 0.0, 0.0)))
+        mb_badge = MeshBuilder()
+        has_badge = _add_front_wall_badge_to_mesh(
+            mb_badge, bx0, bx1, by0, corner_r, foot_h, body_top_z,
+            badge_text=badge_text, badge_icon=badge_icon, badge_photo_mask=badge_photo_mask,
+        )
+        if has_badge:
+            parts.append(("Gridfinity_Front_Badge", mb_badge, badge_color or lip_color, (0.0, 0.0, 0.0)))
 
         total_tris = sum(p[1].metrics()["triangles"] for p in parts)
         total_vol = round(sum(p[1].metrics()["volume_cm3"] for p in parts), 2)
@@ -1596,6 +1852,7 @@ class GridfinityEngine:
         text_color: str = "#FACC15",
         raised_mm: float = 0.6,
         cols_per_row: int = 3,
+        photo_mask: Any = None,
     ) -> Tuple[List[Tuple[str, MeshBuilder, str, Tuple[float, float, float]]], Dict[str, Any]]:
         """
         Generate 1 or a full Batch Plate of multicolor .3MF Gridfinity labels
@@ -1655,10 +1912,15 @@ class GridfinityEngine:
             else:
                 mb_base.add_polygon_prism(ring, 0.0, base_h)
 
-            # Multicolor text + optional icon layer (starts at base_h -> base_h + raised)
-            has_icon = str(icon_name or "").lower() in _WORKSHOP_ICONS
+            # Multicolor text + optional custom logo/photo or workshop icon layer
+            has_photo = isinstance(photo_mask, dict) and bool(photo_mask.get("rows"))
+            has_icon = (not has_photo) and (str(icon_name or "").lower() in _WORKSHOP_ICONS)
             icon_pad = 0.0
-            if has_icon:
+            if has_photo:
+                ic_sz = min(lh * 0.72, 10.5)
+                _add_photo_mask_to_mesh(mb_ink, photo_mask, ox + 3.0 + ic_sz * 0.5, oy + lh * 0.5, ic_sz, ic_sz, base_h, base_h + raised)
+                icon_pad = ic_sz + 3.2
+            elif has_icon:
                 ic_sz = min(lh * 0.66, 9.5)
                 _add_workshop_icon_to_mesh(mb_ink, icon_name, ox + 3.0 + ic_sz * 0.5, oy + lh * 0.5, ic_sz, base_h, base_h + raised)
                 icon_pad = ic_sz + 3.2
@@ -1996,6 +2258,10 @@ class GridfinityEngine:
         efficient_bottom: bool = True,
         magnet_holes: bool = False,
         bin_color: str = "#1E293B",
+        badge_text: str = "",
+        badge_icon: str = "none",
+        badge_photo_mask: Any = None,
+        badge_color: str = "#FACC15",
     ) -> Tuple[List[Tuple[str, MeshBuilder, str, Tuple[float, float, float]]], Dict[str, Any]]:
         """Studio 5: Precision Gridfinity Battery (AA/AAA/18650/CR2032) & SD/MicroSD/USB Organizer Bins."""
         ux = max(1, min(4, int(ux)))
@@ -2024,7 +2290,16 @@ class GridfinityEngine:
 
         def add_circle_hole(cx: float, cy: float, dia: float, segs: int = 22) -> None:
             r = dia * 0.5
-            holes.append([(cx + r * math.cos(2 * math.pi * k / segs), cy + r * math.sin(2 * math.pi * k / segs)) for k in range(segs)])
+            if cx - r < bx0 + 1.6 or cx + r > bx1 - 1.6 or cy - r < by0 + 1.6 or cy + r > by1 - 1.6:
+                return
+            # Also verify circle stays strictly inside rounded outer corners
+            rc_x0, rc_x1 = bx0 + r_out, bx1 - r_out
+            rc_y0, rc_y1 = by0 + r_out, by1 - r_out
+            for ckx, cky in ((rc_x0, rc_y0), (rc_x1, rc_y0), (rc_x1, rc_y1), (rc_x0, rc_y1)):
+                if ((cx < rc_x0 and ckx == rc_x0) or (cx > rc_x1 and ckx == rc_x1)) and ((cy < rc_y0 and cky == rc_y0) or (cy > rc_y1 and cky == rc_y1)):
+                    if math.hypot(cx - ckx, cy - cky) + r > r_out - 0.6:
+                        return
+            ph = 0.037 * (len(holes) + 1); holes.append([(cx + r * math.cos(2 * math.pi * k / segs + ph), cy + r * math.sin(2 * math.pi * k / segs + ph)) for k in range(segs)])
 
         def add_rect_hole(cx: float, cy: float, rw: float, rh: float) -> None:
             hw, hh = rw * 0.5, rh * 0.5
@@ -2046,7 +2321,7 @@ class GridfinityEngine:
         elif organizer_type == "aa_aaa":
             # Left half AA (15.1mm), Right half AAA (11.3mm)
             mid_x = (ix0 + ix1) * 0.5
-            for half_idx, (x_a, x_b, dia) in enumerate(((ix0, mid_x - 1.2, 15.1), (mid_x + 1.2, ix1, 11.3))):
+            for half_idx, (x_a, x_b, dia) in enumerate(((ix0 + 0.8, mid_x - 1.4, 15.1), (mid_x + 1.4, ix1 - 0.8, 11.3))):
                 hw_sec = x_b - x_a
                 step = dia + 2.2
                 nx = max(1, int((hw_sec + 2.2) // step))
@@ -2093,14 +2368,25 @@ class GridfinityEngine:
                 r_idx += 1
 
         mb.add_polygon_prism(outer_ring, floor_z, total_h, holes if holes else None)
-        mt = mb.metrics()
+        parts: List[Tuple[str, MeshBuilder, str, Tuple[float, float, float]]] = [
+            (f"Gridfinity_{organizer_type}_{ux}x{uy}x{uz}u", mb, bin_color, (0.0, 0.0, 0.0))
+        ]
+        mb_badge = MeshBuilder()
+        has_badge = _add_front_wall_badge_to_mesh(
+            mb_badge, bx0, bx1, by0, r_out, z_foot, total_h,
+            badge_text=badge_text, badge_icon=badge_icon, badge_photo_mask=badge_photo_mask,
+        )
+        if has_badge:
+            parts.append(("Gridfinity_Front_Badge", mb_badge, badge_color or "#FACC15", (0.0, 0.0, 0.0)))
         meta = {
             "ux": ux, "uy": uy, "uz": uz,
             "size_x": round(bw, 1), "size_y": round(bd, 1), "size_z": round(total_h, 1),
             "slots": slot_count, "organizer_type": organizer_type,
-            "triangles": mt["triangles"], "volume_cm3": mt["volume_cm3"],
+            "triangles": sum(p[1].metrics()["triangles"] for p in parts),
+            "volume_cm3": round(sum(p[1].metrics()["volume_cm3"] for p in parts), 2),
+            "multicolor": bool(has_badge),
         }
-        return [(f"Gridfinity_{organizer_type}_{ux}x{uy}x{uz}u", mb, bin_color, (0.0, 0.0, 0.0))], meta
+        return parts, meta
 
 
 
@@ -2279,9 +2565,10 @@ CONFIG_UI_HTML = r"""<!DOCTYPE html>
 <title>Orca Gridfinity Studio — Settings</title>
 <style>
 :root { --bg:#ffffff; --fg:#0f172a; --muted:#475569; --card:#f8fafc; --border:#cbd5e1; --accent:#2563eb; }
-body.dark { --bg:#161920; --fg:#f1f5f9; --muted:#94a3b8; --card:#1f242e; --border:#334155; --accent:#3b82f6; }
+html.dark, body.dark { --bg:#161920; --fg:#f1f5f9; --muted:#94a3b8; --card:#1f242e; --border:#334155; --accent:#3b82f6; color-scheme:dark; }
 *{box-sizing:border-box}
-body{margin:0;padding:16px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--fg);font-size:13px}
+html, body{margin:0;background:var(--bg) !important;color:var(--fg) !important;min-height:100%}
+body{padding:16px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;font-size:13px}
 .settings-shell{width:100%;max-width:720px;margin:0 auto}
 h2{margin:0 0 12px;font-size:16px}
 .card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:12px}
@@ -2317,6 +2604,11 @@ button{background:var(--accent);color:#fff;border:0;border-radius:8px;padding:8p
     <option value="42">42 mm (Standard Gridfinity)</option>
     <option value="21">21 mm (Half-Grid)</option>
   </select>
+  <label>Sidebar Dock Panel</label>
+  <select id="auto_open_dock">
+    <option value="true">Active (Auto-open right sidebar)</option>
+    <option value="false">Inactive (Full Page tab only)</option>
+  </select>
   <button id="saveBtn">Save Settings</button>
   <div id="status" class="note" style="margin-top:8px"></div>
 </div>
@@ -2324,17 +2616,20 @@ button{background:var(--accent);color:#fff;border:0;border-radius:8px;padding:8p
 <script>
 const INIT = __INITIAL_CFG_JSON__;
 if (INIT.theme === "dark" || (INIT.theme === "auto" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches)) {
+  document.documentElement.classList.add("dark");
   document.body.classList.add("dark");
 }
 document.getElementById("ui_language").value = INIT.ui_language || "auto";
 document.getElementById("theme").value = INIT.theme || "auto";
 document.getElementById("default_pitch_mm").value = String(INIT.default_pitch_mm || 42);
+document.getElementById("auto_open_dock").value = (INIT.auto_open_dock === false) ? "false" : "true";
 document.getElementById("saveBtn").onclick = () => {
   const payload = {
     action: "save_config",
     ui_language: document.getElementById("ui_language").value,
     theme: document.getElementById("theme").value,
-    default_pitch_mm: parseFloat(document.getElementById("default_pitch_mm").value) || 42.0
+    default_pitch_mm: parseFloat(document.getElementById("default_pitch_mm").value) || 42.0,
+    auto_open_dock: document.getElementById("auto_open_dock").value === "true"
   };
   if (window.orca && window.orca.postMessage) window.orca.postMessage(JSON.stringify(payload));
   else if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.orca) window.webkit.messageHandlers.orca.postMessage(JSON.stringify(payload));
@@ -2365,7 +2660,7 @@ MAIN_UI_HTML = r"""<!DOCTYPE html>
   --warn: #d97706;
   --canvas-bg: #eef2f7;
 }
-body.dark {
+html.dark, body.dark {
   --bg: #12151c;
   --surface: #1b202b;
   --surface2: #242b38;
@@ -2377,12 +2672,19 @@ body.dark {
   --ok: #10b981;
   --warn: #f59e0b;
   --canvas-bg: #0f131a;
+  color-scheme: dark;
 }
 * { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  background: var(--bg) !important;
+  color: var(--fg) !important;
+  min-height: 100%;
+}
 body {
-  margin: 0; padding: 10px;
+  padding: 10px;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  background: var(--bg); color: var(--fg); font-size: 12.5px; line-height: 1.4;
+  font-size: 12.5px; line-height: 1.4;
 }
 .app-shell {
   width: 100%;
@@ -2390,7 +2692,7 @@ body {
   margin: 0 auto;
 }
 .topbar { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px; }
-.brand { font-weight:700; font-size:14px; display:flex; align-items:center; gap:6px; }
+.brand { font-weight:700; font-size:14px; display:flex; align-items:center; gap:6px; color:var(--fg); }
 .badge { font-size:10px; padding:2px 6px; border-radius:999px; background:var(--surface2); border:1px solid var(--border); color:var(--muted); }
 .top-controls { display:flex; gap:6px; align-items:center; }
 .top-controls select, .top-controls button {
@@ -2428,7 +2730,9 @@ input[type="number"], input[type="text"], select, textarea {
 }
 input[type="color"] { width:100%; height:30px; border:1px solid var(--border); border-radius:7px; background:var(--surface2); padding:2px; cursor:pointer; }
 input[type="range"] { width:100%; }
-.chk { display:flex; align-items:center; gap:6px; font-size:12px; margin:5px 0; cursor:pointer; }
+.chk { display:flex; align-items:center; gap:6px; font-size:12px; margin:5px 0; cursor:pointer; color:var(--fg); }
+.chk span { color:var(--fg); }
+.field label { display:block; font-size:11px; font-weight:600; color:var(--muted); margin-bottom:3px; }
 .chk input { width:auto; margin:0; }
 .pitch-bar { display:flex; gap:5px; margin-bottom:8px; align-items:center; }
 .pitch-chip {
@@ -2438,7 +2742,7 @@ input[type="range"] { width:100%; }
 .pitch-chip.active { background:var(--accent); color:#fff; border-color:var(--accent); }
 .dropzone {
   border:1.5px dashed var(--accent); border-radius:8px; padding:10px; text-align:center;
-  background:var(--surface2); cursor:pointer; margin-bottom:8px; font-size:12px;
+  background:var(--surface2); color:var(--fg); cursor:pointer; margin-bottom:8px; font-size:12px;
 }
 .actions { display:grid; grid-template-columns:2fr 1fr; gap:6px; margin-top:8px; }
 .btn-primary {
@@ -2457,6 +2761,22 @@ input[type="range"] { width:100%; }
 }
 .status-bar.ok { border-color:var(--ok); color:var(--ok); }
 .status-bar.warn { border-color:var(--warn); color:var(--warn); }
+
+.quick-recipes {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  padding: 6px 10px; margin: 6px 0 8px 0;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 8px; font-size: 11.5px; color: var(--fg);
+}
+.quick-recipes .qr-label { font-weight: 700; color: var(--muted); margin-right: 2px; }
+.quick-recipes button.qr-btn {
+  border: 1px solid var(--border); background: var(--surface2);
+  color: var(--fg); border-radius: 6px; padding: 4px 9px;
+  font-size: 11px; font-weight: 600; cursor: pointer; transition: all 0.12s;
+}
+.quick-recipes button.qr-btn:hover {
+  border-color: var(--accent); color: var(--accent); background: var(--surface);
+}
 </style>
 </head>
 <body>
@@ -2472,6 +2792,13 @@ input[type="range"] { width:100%; }
   </div>
 </div>
 
+<div class="quick-recipes" id="quickRecipes">
+  <span class="qr-label" data-i18n="qr_label">Quick Start:</span>
+  <button type="button" class="qr-btn" data-recipe="eff_2x2" data-i18n="qr_eff_2x2">2×2 Efficient Bin</button>
+  <button type="button" class="qr-btn" data-recipe="cullenect_1x3" data-i18n="qr_cullenect_1x3">1×3 Cullenect Label Bin</button>
+  <button type="button" class="qr-btn" data-recipe="tech_batt" data-i18n="qr_tech_batt">AA/AAA Battery Organizer</button>
+  <button type="button" class="qr-btn" data-recipe="drawer_base" data-i18n="qr_drawer_base">Drawer Dovetail Baseplate</button>
+</div>
 <div class="tabs">
   <button class="tab-btn active" data-tab="shadow" data-i18n="tab_shadow">📷 Shadowboard</button>
   <button class="tab-btn" data-tab="bin" data-i18n="tab_bin">📦 Smart Bins</button>
@@ -2530,6 +2857,20 @@ input[type="range"] { width:100%; }
     <label class="chk"><input type="checkbox" id="sh_multi" checked> <span data-i18n="chk_multi_floor">Multicolor Contrast Cavity Floor (.3MF)</span></label>
     <label class="chk"><input type="checkbox" id="sh_eff"> <span data-i18n="chk_eff">Efficient Bottom (less filament)</span></label>
     <label class="chk"><input type="checkbox" id="sh_mag"> <span data-i18n="chk_mag">6×2 mm Magnet Holes (underside)</span></label>
+    <div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border)">
+      <label class="lbl" data-i18n="lbl_front_custom">Front Wall Personalization (Text · Icon · Logo/Photo)</label>
+      <div class="grid2">
+        <div><input type="text" id="sh_badge_txt" placeholder="Ex: M3, PILHAS, ALICATE..."></div>
+        <div style="display:flex;gap:4px">
+          <select id="sh_badge_icon" style="flex:1"><option value="none">—</option><option value="screw" data-i18n="ic_screw">Screw</option><option value="bolt" data-i18n="ic_bolt">Bolt</option><option value="hex" data-i18n="ic_hex">Hex Nut</option><option value="wrench" data-i18n="ic_wrench">Wrench</option><option value="drill" data-i18n="ic_drill">Drill Bit</option><option value="sd" data-i18n="ic_sd">SD Card</option><option value="usb" data-i18n="ic_usb">USB</option><option value="battery" data-i18n="ic_battery">Battery</option><option value="chip" data-i18n="ic_chip">Electronics</option><option value="scissors" data-i18n="ic_scissors">Cutters</option></select>
+          <button type="button" class="btn-sec" id="sh_logo_btn" style="padding:5px 8px;white-space:nowrap" title="Upload Logo / Photo (PNG/JPG/SVG)">🖼️</button>
+          <button type="button" class="btn-sec" id="sh_logo_clr" style="padding:5px 7px;display:none" title="Remove Logo / Photo">✕</button>
+        </div>
+      </div>
+      <input type="file" id="sh_logo_in" accept="image/png,image/jpeg,image/webp,image/svg+xml" style="display:none">
+      <div id="sh_logo_info" style="font-size:10.5px;color:var(--muted);margin-top:3px"></div>
+    </div>
+
   </div>
 </div>
 
@@ -2537,9 +2878,9 @@ input[type="range"] { width:100%; }
 <div id="sec-bin" class="section">
   <div class="card">
     <div class="grid3">
-      <div><label class="lbl">Width (X u)</label><input type="number" id="bin_ux" value="2" min="1" max="8"></div>
-      <div><label class="lbl">Depth (Y u)</label><input type="number" id="bin_uy" value="1" min="1" max="8"></div>
-      <div><label class="lbl">Height (Z u)</label><input type="number" id="bin_uz" value="4" min="2" max="12"></div>
+      <div><label class="lbl" data-i18n="lbl_w_xu">Width (X u)</label><input type="number" id="bin_ux" value="2" min="1" max="8"></div>
+      <div><label class="lbl" data-i18n="lbl_d_yu">Depth (Y u)</label><input type="number" id="bin_uy" value="1" min="1" max="8"></div>
+      <div><label class="lbl" data-i18n="lbl_h_zu">Height (Z u)</label><input type="number" id="bin_uz" value="4" min="2" max="12"></div>
     </div>
     <div class="grid3" style="margin-top:6px">
       <div><label class="lbl" data-i18n="lbl_div_x">Dividers X</label><input type="number" id="bin_dx" value="2" min="1" max="6"></div>
@@ -2549,10 +2890,10 @@ input[type="range"] { width:100%; }
     <div style="margin-top:6px">
       <label class="lbl" data-i18n="lbl_label_mode">Label Slot Style</label>
       <select id="bin_lmode">
-        <option value="angled_45">45° Angled Tab (Support-Free)</option>
-        <option value="cullenect">Cullenect Snap-Fit Rail</option>
-        <option value="flat">Flat Label Tab</option>
-        <option value="none">None</option>
+        <option value="angled_45" data-i18n="opt_angled_45">45° Angled Tab (Support-Free)</option>
+        <option value="cullenect" data-i18n="opt_cullenect_rail">Cullenect Snap-Fit Rail</option>
+        <option value="flat" data-i18n="opt_flat_tab">Flat Label Tab</option>
+        <option value="none" data-i18n="opt_none">None</option>
       </select>
     </div>
     <div class="grid2" style="margin-top:6px">
@@ -2565,6 +2906,21 @@ input[type="range"] { width:100%; }
     <label class="chk"><input type="checkbox" id="bin_multi_lip"> <span data-i18n="chk_multi_lip">Color-Coded Stacking Lip (.3MF)</span></label>
     <label class="chk"><input type="checkbox" id="bin_mag"> <span data-i18n="chk_mag">6×2 mm Magnet Holes</span></label>
     <label class="chk"><input type="checkbox" id="bin_hsw"> <span data-i18n="chk_hsw">Rear HSW Hex Wall Connector</span></label>
+    <div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border)">
+      <label class="lbl" data-i18n="lbl_front_custom">Front Wall Personalization (Text · Icon · Logo/Photo)</label>
+      <div class="grid2">
+        <div><input type="text" id="bin_badge_txt" placeholder="Ex: M3, PILHAS, ALICATE..."></div>
+        <div style="display:flex;gap:4px">
+          <select id="bin_badge_icon" style="flex:1"><option value="none">—</option><option value="screw" data-i18n="ic_screw">Screw</option><option value="bolt" data-i18n="ic_bolt">Bolt</option><option value="hex" data-i18n="ic_hex">Hex Nut</option><option value="wrench" data-i18n="ic_wrench">Wrench</option><option value="drill" data-i18n="ic_drill">Drill Bit</option><option value="sd" data-i18n="ic_sd">SD Card</option><option value="usb" data-i18n="ic_usb">USB</option><option value="battery" data-i18n="ic_battery">Battery</option><option value="chip" data-i18n="ic_chip">Electronics</option><option value="scissors" data-i18n="ic_scissors">Cutters</option></select>
+          <button type="button" class="btn-sec" id="bin_logo_btn" style="padding:5px 8px;white-space:nowrap" title="Upload Logo / Photo (PNG/JPG/SVG)">🖼️</button>
+          <button type="button" class="btn-sec" id="bin_logo_clr" style="padding:5px 7px;display:none" title="Remove Logo / Photo">✕</button>
+        </div>
+      </div>
+      <input type="file" id="bin_logo_in" accept="image/png,image/jpeg,image/webp,image/svg+xml" style="display:none">
+      <div id="bin_logo_info" style="font-size:10.5px;color:var(--muted);margin-top:3px"></div>
+      <div style="margin-top:5px"><div><label class="lbl" data-i18n="lbl_badge_col">Front Badge Color (.3MF)</label><input type="color" id="bin_badge_col" value="#facc15"></div></div>
+    </div>
+
   </div>
 </div>
 
@@ -2575,18 +2931,18 @@ input[type="range"] { width:100%; }
       <div>
         <label class="lbl" data-i18n="lbl_tag_style">Label Format</label>
         <select id="lb_style">
-          <option value="cullenect">Cullenect Snap-Fit</option>
-          <option value="tab_insert">Standard Tab Insert</option>
-          <option value="drawer_plate">Magnetic Drawer Plate</option>
+          <option value="cullenect" data-i18n="opt_lb_cullenect">Cullenect Snap-Fit</option>
+          <option value="tab_insert" data-i18n="opt_lb_tab">Standard Tab Insert</option>
+          <option value="drawer_plate" data-i18n="opt_lb_drawer">Magnetic Drawer Plate</option>
         </select>
       </div>
       <div>
         <label class="lbl" data-i18n="lbl_icon">Workshop Icon</label>
         <select id="lb_icon">
-          <option value="screw">Screw</option><option value="bolt">Bolt</option><option value="hex">Hex Nut</option>
-          <option value="wrench">Wrench</option><option value="drill">Drill Bit</option><option value="sd">SD Card</option>
-          <option value="usb">USB</option><option value="battery">Battery</option><option value="chip">Electronics</option>
-          <option value="scissors">Cutters</option><option value="none">No Icon</option>
+          <option value="screw" data-i18n="ic_screw">Screw</option><option value="bolt" data-i18n="ic_bolt">Bolt</option><option value="hex" data-i18n="ic_hex">Hex Nut</option>
+          <option value="wrench" data-i18n="ic_wrench">Wrench</option><option value="drill" data-i18n="ic_drill">Drill Bit</option><option value="sd" data-i18n="ic_sd">SD Card</option>
+          <option value="usb" data-i18n="ic_usb">USB</option><option value="battery" data-i18n="ic_battery">Battery</option><option value="chip" data-i18n="ic_chip">Electronics</option>
+          <option value="scissors" data-i18n="ic_scissors">Cutters</option><option value="none" data-i18n="ic_none">No Icon</option>
         </select>
       </div>
     </div>
@@ -2598,6 +2954,12 @@ input[type="range"] { width:100%; }
       <div><label class="lbl" data-i18n="lbl_bin_w">Width (u)</label><input type="number" id="lb_ux" value="1" min="1" max="6"></div>
       <div><label class="lbl" data-i18n="lbl_base_col">Base Color</label><input type="color" id="lb_col_base" value="#111827"></div>
       <div><label class="lbl" data-i18n="lbl_txt_col">Text Color</label><input type="color" id="lb_col_txt" value="#facc15"></div>
+    </div>
+    <div style="margin-top:7px;display:flex;align-items:center;gap:6px">
+      <button type="button" class="btn-sec" id="lb_logo_btn" style="padding:5px 10px;font-size:11px" data-i18n="btn_custom_logo">🖼️ Custom Logo / Photo (optional)</button>
+      <button type="button" class="btn-sec" id="lb_logo_clr" style="padding:5px 8px;font-size:11px;display:none">✕</button>
+      <span id="lb_logo_info" style="font-size:10.5px;color:var(--muted)"></span>
+      <input type="file" id="lb_logo_in" accept="image/png,image/jpeg,image/webp,image/svg+xml" style="display:none">
     </div>
   </div>
 </div>
@@ -2616,8 +2978,8 @@ input[type="range"] { width:100%; }
     <div style="margin-top:6px">
       <label class="lbl" data-i18n="lbl_bp_style">Baseplate Style</label>
       <select id="bp_style">
-        <option value="skeleton">Lightweight Skeleton</option>
-        <option value="solid_magnet">Solid + 6×2 mm Magnet Pockets</option>
+        <option value="skeleton" data-i18n="opt_bp_skel">Lightweight Skeleton</option>
+        <option value="solid_magnet" data-i18n="opt_bp_solid">Solid + 6×2 mm Magnet Pockets</option>
       </select>
     </div>
     <label class="chk"><input type="checkbox" id="bp_pad" checked> <span data-i18n="chk_pad">Auto Edge Padding (exact drawer fit)</span></label>
@@ -2629,30 +2991,48 @@ input[type="range"] { width:100%; }
   <div class="card">
     <div class="field"><label data-i18n="lbl_tech_type">Organizer Type</label>
       <select id="tc_type">
-        <option value="aa_aaa" selected>AA + AAA Mixed Battery Bin</option>
-        <option value="aa">AA Batteries Only (Ø 15.1 mm)</option>
-        <option value="aaa">AAA Batteries Only (Ø 11.3 mm)</option>
-        <option value="18650">18650 Li-Ion Cells (Ø 19.3 mm)</option>
-        <option value="cr2032">CR2032 Coin Cell Slots</option>
-        <option value="sd_usb">SD + MicroSD + USB-A / USB-C</option>
+        <option value="aa_aaa" selected data-i18n="opt_tc_aa_aaa">AA + AAA Mixed Battery Bin</option>
+        <option value="aa" data-i18n="opt_tc_aa">AA Batteries Only (Ø 15.1 mm)</option>
+        <option value="aaa" data-i18n="opt_tc_aaa">AAA Batteries Only (Ø 11.3 mm)</option>
+        <option value="18650" data-i18n="opt_tc_18650">18650 Li-Ion Cells (Ø 19.3 mm)</option>
+        <option value="cr2032" data-i18n="opt_tc_cr2032">CR2032 Coin Cell Slots</option>
+        <option value="sd_usb" data-i18n="opt_tc_sd_usb">SD + MicroSD + USB-A / USB-C</option>
       </select>
     </div>
     <div class="grid3">
       <div class="field"><label>X (u)</label><input type="number" id="tc_ux" value="2" min="1" max="4"></div>
       <div class="field"><label>Y (u)</label><input type="number" id="tc_uy" value="1" min="1" max="4"></div>
-      <div class="field"><label>Height (u)</label><input type="number" id="tc_uz" value="4" min="2" max="8"></div>
+      <div class="field"><label data-i18n="lbl_height_u">Height (u)</label><input type="number" id="tc_uz" value="4" min="2" max="8"></div>
     </div>
     <div class="grid2">
-      <label class="chk"><input type="checkbox" id="tc_eff" checked> <span data-i18n="lbl_eff">Efficient Bottom</span></label>
-      <label class="chk"><input type="checkbox" id="tc_mag"> <span data-i18n="lbl_mag">6×2 Magnet Holes</span></label>
+      <label class="chk"><input type="checkbox" id="tc_eff" checked> <span data-i18n="chk_eff">Efficient Bottom</span></label>
+      <label class="chk"><input type="checkbox" id="tc_mag"> <span data-i18n="chk_mag">6×2 Magnet Holes</span></label>
     </div>
+    <div class="grid2" style="margin-top:6px">
+      <div><label class="lbl" data-i18n="lbl_bin_color">Bin Color</label><input type="color" id="tc_col_bin" value="#1e293b"></div>
+      <div><label class="lbl" data-i18n="lbl_badge_col">Front Badge Color (.3MF)</label><input type="color" id="tc_badge_col" value="#facc15"></div>
+    </div>
+    <div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border)">
+      <label class="lbl" data-i18n="lbl_front_custom">Front Wall Personalization (Text · Icon · Logo/Photo)</label>
+      <div class="grid2">
+        <div><input type="text" id="tc_badge_txt" placeholder="Ex: M3, PILHAS, ALICATE..."></div>
+        <div style="display:flex;gap:4px">
+          <select id="tc_badge_icon" style="flex:1"><option value="none">—</option><option value="screw" data-i18n="ic_screw">Screw</option><option value="bolt" data-i18n="ic_bolt">Bolt</option><option value="hex" data-i18n="ic_hex">Hex Nut</option><option value="wrench" data-i18n="ic_wrench">Wrench</option><option value="drill" data-i18n="ic_drill">Drill Bit</option><option value="sd" data-i18n="ic_sd">SD Card</option><option value="usb" data-i18n="ic_usb">USB</option><option value="battery" data-i18n="ic_battery">Battery</option><option value="chip" data-i18n="ic_chip">Electronics</option><option value="scissors" data-i18n="ic_scissors">Cutters</option></select>
+          <button type="button" class="btn-sec" id="tc_logo_btn" style="padding:5px 8px;white-space:nowrap" title="Upload Logo / Photo (PNG/JPG/SVG)">🖼️</button>
+          <button type="button" class="btn-sec" id="tc_logo_clr" style="padding:5px 7px;display:none" title="Remove Logo / Photo">✕</button>
+        </div>
+      </div>
+      <input type="file" id="tc_logo_in" accept="image/png,image/jpeg,image/webp,image/svg+xml" style="display:none">
+      <div id="tc_logo_info" style="font-size:10.5px;color:var(--muted);margin-top:3px"></div>
+    </div>
+
   </div>
 </div>
 <div class="actions">
   <button class="btn-primary" id="btnLoad3mf" data-i18n="btn_load_3mf">🚀 Export .3MF (AMS/ACE)</button>
   <button class="btn-sec" id="btnLoadStl" data-i18n="btn_load_stl">STL</button>
 </div>
-<div id="statusBar" class="status-bar">Ready · 100% offline pure Python + NumPy engine.</div>
+<div id="statusBar" class="status-bar" data-i18n="status_ready">Ready · 100% offline pure Python + NumPy engine.</div>
 
 </div>
 <script>
@@ -2675,7 +3055,7 @@ const I18N = {
     lbl_bin_w:"Width (u)", lbl_base_col:"Base Color", lbl_txt_col:"Text Color",
     lbl_dw:"Drawer Width (mm)", lbl_dd:"Drawer Depth (mm)", lbl_bw:"Bed Width (mm)", lbl_bd:"Bed Depth (mm)",
     lbl_bp_style:"Baseplate Style", chk_pad:"Auto Edge Padding (exact drawer fit)", chk_dove:"Interlocking Dovetail Split Joints",
-    btn_load_3mf:"🚀 Export .3MF (AMS/ACE)", btn_load_stl:"STL"
+    btn_load_3mf:"🚀 Export .3MF (AMS/ACE)", btn_load_stl:"STL", qr_label:"Quick Start:", qr_eff_2x2:"2×2 Efficient Bin", qr_cullenect_1x3:"1×3 Cullenect Label Bin", qr_tech_batt:"AA/AAA Battery Organizer", qr_drawer_base:"Drawer Dovetail Baseplate", status_ready:"Ready · 100% offline pure Python + NumPy engine.", status_saved:"Settings saved.", lbl_front_custom:"Front Wall Personalization (Text · Icon · Logo/Photo)", lbl_badge_col:"Front Badge Color (.3MF)", btn_custom_logo:"🖼️ Custom Logo / Photo (optional)", lbl_w_xu:"Width (X u)", lbl_d_yu:"Depth (Y u)", lbl_h_zu:"Height (Z u)", opt_angled_45:"45° Angled Tab (Support-Free)", opt_cullenect_rail:"Cullenect Snap-Fit Rail", opt_flat_tab:"Flat Label Tab", opt_none:"None", opt_lb_cullenect:"Cullenect Snap-Fit", opt_lb_tab:"Standard Tab Insert", opt_lb_drawer:"Magnetic Drawer Plate", opt_bp_skel:"Lightweight Skeleton", opt_bp_solid:"Solid + 6×2 mm Magnet Pockets", opt_tc_aa_aaa:"AA + AAA Mixed Battery Bin", opt_tc_aa:"AA Batteries Only (Ø 15.1 mm)", opt_tc_aaa:"AAA Batteries Only (Ø 11.3 mm)", opt_tc_18650:"18650 Li-Ion Cells (Ø 19.3 mm)", opt_tc_cr2032:"CR2032 Coin Cell Slots", opt_tc_sd_usb:"SD + MicroSD + USB-A / USB-C", ic_none:"No Icon", ic_screw:"Screw", ic_bolt:"Bolt", ic_hex:"Hex Nut", ic_wrench:"Wrench", ic_drill:"Drill Bit", ic_sd:"SD Card", ic_usb:"USB", ic_battery:"Battery", ic_chip:"Electronics", ic_scissors:"Cutters", status_build_3mf:"Building watertight .3MF...", status_build_stl:"Building binary .STL..."
   },
   pt: { tab_tech: "🔋 Pilhas/SD", lbl_tech_type: "Tipo de Organizador", 
     lbl_rot:"Rotação (°)", 
@@ -2693,7 +3073,7 @@ const I18N = {
     lbl_bin_w:"Largura (u)", lbl_base_col:"Cor Base", lbl_txt_col:"Cor Texto",
     lbl_dw:"Largura Gaveta (mm)", lbl_dd:"Prof. Gaveta (mm)", lbl_bw:"Largura Mesa (mm)", lbl_bd:"Prof. Mesa (mm)",
     lbl_bp_style:"Tipo de Baseplate", chk_pad:"Preenchimento de Borda (encaixe exato)", chk_dove:"Encaixes Dovetail nas Divisões",
-    btn_load_3mf:"🚀 Exportar .3MF (AMS/ACE)", btn_load_stl:"STL"
+    btn_load_3mf:"🚀 Exportar .3MF (AMS/ACE)", btn_load_stl:"STL", qr_label:"Início Rápido:", qr_eff_2x2:"Bin Econômico 2×2", qr_cullenect_1x3:"Bin Etiqueta Cullenect 1×3", qr_tech_batt:"Organizador Pilhas AA/AAA", qr_drawer_base:"Baseplate Gaveta Dovetail", status_ready:"Pronto · Motor 100% offline em Python + NumPy.", status_saved:"Configurações salvas.", lbl_front_custom:"Personalização Frontal (Texto · Ícone · Foto/Logo)", lbl_badge_col:"Cor do Relevo Frontal (.3MF)", btn_custom_logo:"🖼️ Logo / Foto Personalizada (opcional)", lbl_w_xu:"Ancho (X u)", lbl_d_yu:"Fondo (Y u)", lbl_h_zu:"Alto (Z u)", opt_angled_45:"Pestaña 45° (Sin Soportes)", opt_cullenect_rail:"Carril Cullenect Snap-Fit", opt_flat_tab:"Pestaña Plana", opt_none:"Ninguno", opt_lb_cullenect:"Cullenect Snap-Fit", opt_lb_tab:"Etiqueta Estándar", opt_lb_drawer:"Placa Magnética de Cajón", opt_bp_skel:"Esqueleto Ligero", opt_bp_solid:"Sólida + Imanes 6×2 mm", opt_tc_aa_aaa:"Pilas AA + AAA Mixto", opt_tc_aa:"Solo Pilas AA (Ø 15,1 mm)", opt_tc_aaa:"Solo Pilas AAA (Ø 11,3 mm)", opt_tc_18650:"Celdas 18650 Li-Ion (Ø 19,3 mm)", opt_tc_cr2032:"Pilas Botón CR2032", opt_tc_sd_usb:"SD + MicroSD + USB-A / USB-C", ic_none:"Sin Icono", ic_screw:"Tornillo", ic_bolt:"Perno", ic_hex:"Tuerca", ic_wrench:"Llave", ic_drill:"Broca", ic_sd:"Tarjeta SD", ic_usb:"USB", ic_battery:"Pila/Batería", ic_chip:"Electrónica", ic_scissors:"Alicates/Tijeras", status_build_3mf:"Generando .3MF estanco...", status_build_stl:"Generando .STL binario...", lbl_w_xu:"Largura (X u)", lbl_d_yu:"Profundidade (Y u)", lbl_h_zu:"Altura (Z u)", opt_angled_45:"Aba 45° (Sem Suporte)", opt_cullenect_rail:"Trilho Cullenect Snap-Fit", opt_flat_tab:"Aba Plana", opt_none:"Nenhuma", opt_lb_cullenect:"Cullenect Snap-Fit", opt_lb_tab:"Etiqueta de Encaixe Padrão", opt_lb_drawer:"Placa Magnética p/ Gaveta", opt_bp_skel:"Esqueleto Leve (Econômico)", opt_bp_solid:"Sólida + Alojamentos Ímã 6×2 mm", opt_tc_aa_aaa:"Pilhas AA + AAA Misto", opt_tc_aa:"Apenas Pilhas AA (Ø 15,1 mm)", opt_tc_aaa:"Apenas Pilhas AAA (Ø 11,3 mm)", opt_tc_18650:"Células 18650 Li-Ion (Ø 19,3 mm)", opt_tc_cr2032:"Baterias Moeda CR2032", opt_tc_sd_usb:"SD + MicroSD + USB-A / USB-C", ic_none:"Sem Ícone", ic_screw:"Parafuso", ic_bolt:"Parafuso Sextavado", ic_hex:"Porca Sextavada", ic_wrench:"Chave", ic_drill:"Broca", ic_sd:"Cartão SD", ic_usb:"USB", ic_battery:"Pilha/Bateria", ic_chip:"Eletrônica", ic_scissors:"Alicate/Tesoura", status_build_3mf:"Gerando .3MF estanque...", status_build_stl:"Gerando .STL binário..."
   },
   es: { tab_tech: "🔋 Pilas/SD", lbl_tech_type: "Tipo de Organizador", 
     lbl_rot:"Rotación (°)", 
@@ -2711,7 +3091,7 @@ const I18N = {
     lbl_bin_w:"Ancho (u)", lbl_base_col:"Color Base", lbl_txt_col:"Color Texto",
     lbl_dw:"Ancho Cajón (mm)", lbl_dd:"Fondo Cajón (mm)", lbl_bw:"Ancho Cama (mm)", lbl_bd:"Fondo Cama (mm)",
     lbl_bp_style:"Estilo Baseplate", chk_pad:"Relleno de Bordes", chk_dove:"Uniones Cola de Milano",
-    btn_load_3mf:"🚀 Cargar a Mesa (.3MF)", btn_load_stl:"STL"
+    btn_load_3mf:"🚀 Exportar .3MF (AMS/ACE)", btn_load_stl:"STL", qr_label:"Inicio Rápido:", qr_eff_2x2:"Bin Eficiente 2×2", qr_cullenect_1x3:"Bin Etiqueta Cullenect 1×3", qr_tech_batt:"Organizador Pilas AA/AAA", qr_drawer_base:"Baseplate Cajón Cola de Milano", status_ready:"Listo · Motor 100% offline en Python + NumPy.", status_saved:"Ajustes guardados.", lbl_front_custom:"Personalización Frontal (Texto · Icono · Foto/Logo)", lbl_badge_col:"Color Relieve Frontal (.3MF)", btn_custom_logo:"🖼️ Logo / Foto Personalizada (opcional)"
   },
   de: { tab_tech: "🔋 Batterien/SD", lbl_tech_type: "Organizer-Typ", 
     lbl_rot:"Drehung (°)", 
@@ -2729,7 +3109,7 @@ const I18N = {
     lbl_bin_w:"Breite (u)", lbl_base_col:"Basisfarbe", lbl_txt_col:"Textfarbe",
     lbl_dw:"Schublade B (mm)", lbl_dd:"Schublade T (mm)", lbl_bw:"Druckbett B (mm)", lbl_bd:"Druckbett T (mm)",
     lbl_bp_style:"Grundplatten-Stil", chk_pad:"Randausgleich", chk_dove:"Schwalbenschwanz-Verbinder",
-    btn_load_3mf:"🚀 Auf Druckbett (.3MF)", btn_load_stl:"STL"
+    btn_load_3mf:"🚀 .3MF exportieren (AMS/ACE)", btn_load_stl:"STL", qr_label:"Schnellstart:", qr_eff_2x2:"2×2 Sparsame Box", qr_cullenect_1x3:"1×3 Cullenect-Etikettenbox", qr_tech_batt:"AA/AAA Batterie-Organizer", qr_drawer_base:"Schubladen-Grundplatte", status_ready:"Bereit · 100% Offline Python + NumPy Engine.", status_saved:"Einstellungen gespeichert.", lbl_front_custom:"Front-Personalisierung (Text · Icon · Foto/Logo)", lbl_badge_col:"Front-Relief Farbe (.3MF)", btn_custom_logo:"🖼️ Eigenes Logo / Foto (optional)", lbl_w_xu:"Breite (X u)", lbl_d_yu:"Tiefe (Y u)", lbl_h_zu:"Höhe (Z u)", opt_angled_45:"45° Lasche (Stützfrei)", opt_cullenect_rail:"Cullenect Snap-Fit Schiene", opt_flat_tab:"Flache Lasche", opt_none:"Keine", opt_lb_cullenect:"Cullenect Snap-Fit", opt_lb_tab:"Standard-Einschub", opt_lb_drawer:"Magnet-Schubladenschild", opt_bp_skel:"Leichtes Skelett", opt_bp_solid:"Massiv + 6×2 mm Magnetlöcher", opt_tc_aa_aaa:"AA + AAA Batterien Gemischt", opt_tc_aa:"Nur AA Batterien (Ø 15,1 mm)", opt_tc_aaa:"Nur AAA Batterien (Ø 11,3 mm)", opt_tc_18650:"18650 Li-Ion Zellen (Ø 19,3 mm)", opt_tc_cr2032:"CR2032 Knopfzellen", opt_tc_sd_usb:"SD + MicroSD + USB-A / USB-C", ic_none:"Kein Icon", ic_screw:"Schraube", ic_bolt:"Bolzen", ic_hex:"Mutter", ic_wrench:"Schlüssel", ic_drill:"Bohrer", ic_sd:"SD-Karte", ic_usb:"USB", ic_battery:"Batterie", ic_chip:"Elektronik", ic_scissors:"Zange/Schere", status_build_3mf:"Erstelle wasserdichtes .3MF...", status_build_stl:"Erstelle binäres .STL..."
   },
   fr: { tab_tech: "🔋 Piles/SD", lbl_tech_type: "Type d’Organiseur", 
     lbl_rot:"Rotation (°)", 
@@ -2747,7 +3127,7 @@ const I18N = {
     lbl_bin_w:"Largeur (u)", lbl_base_col:"Couleur Base", lbl_txt_col:"Couleur Texte",
     lbl_dw:"Largeur Tiroir (mm)", lbl_dd:"Prof. Tiroir (mm)", lbl_bw:"Plateau X (mm)", lbl_bd:"Plateau Y (mm)",
     lbl_bp_style:"Style Baseplate", chk_pad:"Marges Auto", chk_dove:"Queues d'Aronde",
-    btn_load_3mf:"🚀 Charger sur Plateau (.3MF)", btn_load_stl:"STL"
+    btn_load_3mf:"🚀 Exporter .3MF (AMS/ACE)", btn_load_stl:"STL", qr_label:"Démarrage Rapide :", qr_eff_2x2:"Bac Éco 2×2", qr_cullenect_1x3:"Bac Étiquette Cullenect 1×3", qr_tech_batt:"Organiseur Piles AA/AAA", qr_drawer_base:"Baseplate Tiroir Queue d’Aronde", status_ready:"Prêt · Moteur 100% hors-ligne Python + NumPy.", status_saved:"Paramètres enregistrés.", lbl_front_custom:"Personnalisation Frontale (Texte · Icône · Photo/Logo)", lbl_badge_col:"Couleur Relief Frontal (.3MF)", btn_custom_logo:"🖼️ Logo / Photo Perso (optionnel)", lbl_w_xu:"Largeur (X u)", lbl_d_yu:"Profondeur (Y u)", lbl_h_zu:"Hauteur (Z u)", opt_angled_45:"Onglet 45° (Sans Support)", opt_cullenect_rail:"Rail Cullenect Snap-Fit", opt_flat_tab:"Onglet Plat", opt_none:"Aucun", opt_lb_cullenect:"Cullenect Snap-Fit", opt_lb_tab:"Étiquette Standard", opt_lb_drawer:"Plaque Magnétique Tiroir", opt_bp_skel:"Squelette Léger", opt_bp_solid:"Pleine + Aimants 6×2 mm", opt_tc_aa_aaa:"Piles AA + AAA Mixte", opt_tc_aa:"Piles AA Uniquement (Ø 15,1 mm)", opt_tc_aaa:"Piles AAA Uniquement (Ø 11,3 mm)", opt_tc_18650:"Cellules 18650 Li-Ion (Ø 19,3 mm)", opt_tc_cr2032:"Piles Bouton CR2032", opt_tc_sd_usb:"SD + MicroSD + USB-A / USB-C", ic_none:"Sans Icône", ic_screw:"Vis", ic_bolt:"Boulon", ic_hex:"Écrou", ic_wrench:"Clé", ic_drill:"Foret", ic_sd:"Carte SD", ic_usb:"USB", ic_battery:"Pile/Batterie", ic_chip:"Électronique", ic_scissors:"Pinces/Ciseaux", status_build_3mf:"Génération .3MF étanche...", status_build_stl:"Génération .STL binaire..."
   },
   zh: { tab_tech: "🔋 电池/SD卡", lbl_tech_type: "收纳类型", 
     lbl_rot:"旋转角度 (°)", 
@@ -2765,7 +3145,7 @@ const I18N = {
     lbl_bin_w:"宽度 (u)", lbl_base_col:"底色", lbl_txt_col:"文字色",
     lbl_dw:"抽屉宽 (mm)", lbl_dd:"抽屉深 (mm)", lbl_bw:"热床宽 (mm)", lbl_bd:"热床深 (mm)",
     lbl_bp_style:"底板样式", chk_pad:"自动边缘填充", chk_dove:"燕尾榫拼接",
-    btn_load_3mf:"🚀 加载到打印板 (.3MF)", btn_load_stl:"STL"
+    btn_load_3mf:"🚀 导出 .3MF (AMS/ACE)", btn_load_stl:"STL", qr_label:"快速模板:", qr_eff_2x2:"2×2 省料收纳盒", qr_cullenect_1x3:"1×3 Cullenect 标签盒", qr_tech_batt:"AA/AAA 电池收纳盒", qr_drawer_base:"抽屉燕尾底板", status_ready:"就绪 · 100% 离线 Python + NumPy 引擎。", status_saved:"设置已保存。", lbl_front_custom:"正面个性化定制 (文字 · 图标 · 照片/Logo)", lbl_badge_col:"正面浮雕颜色 (.3MF)", btn_custom_logo:"🖼️ 自定义 Logo / 照片 (可选)", lbl_w_xu:"宽度 (X u)", lbl_d_yu:"深度 (Y u)", lbl_h_zu:"高度 (Z u)", opt_angled_45:"45° 斜面标签槽 (免支撑)", opt_cullenect_rail:"Cullenect 卡扣导轨", opt_flat_tab:"平直标签槽", opt_none:"无", opt_lb_cullenect:"Cullenect 卡扣标签", opt_lb_tab:"标准插片标签", opt_lb_drawer:"磁吸抽屉铭牌", opt_bp_skel:"轻量镂空底板", opt_bp_solid:"实心 + 6×2 mm 磁铁孔", opt_tc_aa_aaa:"5号 AA + 7号 AAA 混合电池盒", opt_tc_aa:"仅 5号 AA 电池 (Ø 15.1 mm)", opt_tc_aaa:"仅 7号 AAA 电池 (Ø 11.3 mm)", opt_tc_18650:"18650 锂电池 (Ø 19.3 mm)", opt_tc_cr2032:"CR2032 纽扣电池槽", opt_tc_sd_usb:"SD + MicroSD + USB-A / USB-C", ic_none:"无图标", ic_screw:"螺丝", ic_bolt:"螺栓", ic_hex:"六角螺母", ic_wrench:"扳手", ic_drill:"钻头", ic_sd:"SD 卡", ic_usb:"USB", ic_battery:"电池", ic_chip:"电子元件", ic_scissors:"剪钳", status_build_3mf:"正在生成无破面 .3MF...", status_build_stl:"正在生成二进制 .STL..."
   },
   ja: { tab_tech: "🔋 電池/SDカード", lbl_tech_type: "オーガナイザー種別", 
     lbl_rot:"回転 (°)", 
@@ -2783,7 +3163,7 @@ const I18N = {
     lbl_bin_w:"幅 (u)", lbl_base_col:"ベース色", lbl_txt_col:"文字色",
     lbl_dw:"引き出し幅 (mm)", lbl_dd:"引き出し奥行 (mm)", lbl_bw:"ベッド幅 (mm)", lbl_bd:"ベッド奥行 (mm)",
     lbl_bp_style:"ベーススタイル", chk_pad:"端パディング", chk_dove:"ダブテール結合",
-    btn_load_3mf:"🚀 プレートへ読込 (.3MF)", btn_load_stl:"STL"
+    btn_load_3mf:"🚀 .3MF 書き出し (AMS/ACE)", btn_load_stl:"STL", qr_label:"クイック開始:", qr_eff_2x2:"2×2 省材ビン", qr_cullenect_1x3:"1×3 Cullenect ラベルビン", qr_tech_batt:"AA/AAA 電池オーガナイザー", qr_drawer_base:"引き出し用ダブテールベース", status_ready:"準備完了 · 100% オフライン Python + NumPy エンジン。", status_saved:"設定を保存しました。", lbl_front_custom:"前面カスタマイズ (文字・アイコン・写真/ロゴ)", lbl_badge_col:"前面バッジ色 (.3MF)", btn_custom_logo:"🖼️ カスタムロゴ / 写真 (任意)", lbl_w_xu:"幅 (X u)", lbl_d_yu:"奥行 (Y u)", lbl_h_zu:"高さ (Z u)", opt_angled_45:"45° 傾斜タブ (サポート不要)", opt_cullenect_rail:"Cullenect スナップレール", opt_flat_tab:"フラットタブ", opt_none:"なし", opt_lb_cullenect:"Cullenect スナップフィット", opt_lb_tab:"標準タブインサート", opt_lb_drawer:"マグネット引き出しプレート", opt_bp_skel:"軽量スケルトン", opt_bp_solid:"ソリッド + 6×2 mm 磁石穴", opt_tc_aa_aaa:"単3 + 単4 混合電池ビン", opt_tc_aa:"単3電池のみ (Ø 15.1 mm)", opt_tc_aaa:"単4電池のみ (Ø 11.3 mm)", opt_tc_18650:"18650 リチウム電池 (Ø 19.3 mm)", opt_tc_cr2032:"CR2032 ボタン電池スロット", opt_tc_sd_usb:"SD + MicroSD + USB-A / USB-C", ic_none:"アイコンなし", ic_screw:"ネジ", ic_bolt:"ボルト", ic_hex:"六角ナット", ic_wrench:"レンチ", ic_drill:"ドリル刃", ic_sd:"SDカード", ic_usb:"USB", ic_battery:"電池", ic_chip:"電子部品", ic_scissors:"ニッパー/ハサミ", status_build_3mf:"水密 .3MF を生成中...", status_build_stl:"バイナリ .STL を生成中..."
   }
 };
 
@@ -3266,6 +3646,178 @@ function drawPreview() {
   }
 }
 
+
+const customMasks = { sh: null, bin: null, tc: null, lb: null };
+const customMaskImgs = { sh: null, bin: null, tc: null, lb: null };
+const customMaskInv = { sh: false, bin: false, tc: false, lb: false };
+
+function _computeOtsu(lums) {
+  const hist = new Array(256).fill(0);
+  for (let i = 0; i < lums.length; i++) hist[Math.max(0, Math.min(255, Math.round(lums[i])))]++;
+  const total = lums.length || 1;
+  let sum = 0;
+  for (let t = 0; t < 256; t++) sum += t * hist[t];
+  let sumB = 0, wB = 0, varMax = -1, thresh = 128;
+  for (let t = 0; t < 256; t++) {
+    wB += hist[t];
+    if (wB === 0) continue;
+    const wF = total - wB;
+    if (wF === 0) break;
+    sumB += t * hist[t];
+    const mB = sumB / wB, mF = (sum - sumB) / wF;
+    const v = wB * wF * (mB - mF) * (mB - mF);
+    if (v > varMax) { varMax = v; thresh = t; }
+  }
+  return thresh;
+}
+
+function _buildMaskFromImg(img, fileName, key) {
+  const sz = 44;
+  const cv = document.createElement("canvas");
+  cv.width = sz; cv.height = sz;
+  const ctx = cv.getContext("2d");
+  ctx.clearRect(0, 0, sz, sz);
+  const scale = Math.min(sz / Math.max(1, img.width), sz / Math.max(1, img.height));
+  const dw = Math.max(4, Math.round(img.width * scale));
+  const dh = Math.max(4, Math.round(img.height * scale));
+  const dx0 = Math.floor((sz - dw) / 2), dy0 = Math.floor((sz - dh) / 2);
+  const dx1 = Math.min(sz - 1, dx0 + dw - 1), dy1 = Math.min(sz - 1, dy0 + dh - 1);
+  ctx.drawImage(img, dx0, dy0, dw, dh);
+  const data = ctx.getImageData(0, 0, sz, sz).data;
+
+  // Check alpha transparency STRICTLY INSIDE the drawn image rect (never outer canvas padding!)
+  let innerTotal = 0, innerTrans = 0;
+  for (let y = dy0; y <= dy1; y++) {
+    for (let x = dx0; x <= dx1; x++) {
+      innerTotal++;
+      if (data[(y * sz + x) * 4 + 3] < 200) innerTrans++;
+    }
+  }
+  const hasRealTrans = innerTotal > 0 && (innerTrans / innerTotal) >= 0.05;
+
+  // Sample perimeter inside drawn rect to detect uniform background vs full-bleed photo
+  const borderRGB = [];
+  for (let x = dx0; x <= dx1; x++) {
+    for (const y of [dy0, dy1]) {
+      const p = (y * sz + x) * 4;
+      borderRGB.push([data[p], data[p + 1], data[p + 2]]);
+    }
+  }
+  for (let y = dy0 + 1; y < dy1; y++) {
+    for (const x of [dx0, dx1]) {
+      const p = (y * sz + x) * 4;
+      borderRGB.push([data[p], data[p + 1], data[p + 2]]);
+    }
+  }
+  let bgR = 255, bgG = 255, bgB = 255, borderSpread = 999;
+  if (borderRGB.length > 0) {
+    bgR = borderRGB.reduce((a, c) => a + c[0], 0) / borderRGB.length;
+    bgG = borderRGB.reduce((a, c) => a + c[1], 0) / borderRGB.length;
+    bgB = borderRGB.reduce((a, c) => a + c[2], 0) / borderRGB.length;
+    borderSpread = borderRGB.reduce((a, c) => a + Math.hypot(c[0] - bgR, c[1] - bgG, c[2] - bgB), 0) / borderRGB.length;
+  }
+
+  const lums = [];
+  for (let y = dy0; y <= dy1; y++) {
+    for (let x = dx0; x <= dx1; x++) {
+      const p = (y * sz + x) * 4;
+      lums.push(0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2]);
+    }
+  }
+  const otsu = _computeOtsu(lums);
+  const bgLum = 0.299 * bgR + 0.587 * bgG + 0.114 * bgB;
+  const inv = !!customMaskInv[key];
+
+  const grid = [];
+  let minX = sz, maxX = -1, minY = sz, maxY = -1;
+  for (let y = 0; y < sz; y++) {
+    const row = [];
+    for (let x = 0; x < sz; x++) {
+      let on = false;
+      if (x >= dx0 && x <= dx1 && y >= dy0 && y <= dy1) {
+        const p = (y * sz + x) * 4;
+        if (hasRealTrans) {
+          on = data[p + 3] >= 120;
+        } else if (borderSpread < 32) {
+          const dist = Math.hypot(data[p] - bgR, data[p + 1] - bgG, data[p + 2] - bgB);
+          on = dist > 38;
+        } else {
+          const lum = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+          on = bgLum >= 128 ? (lum < otsu) : (lum > otsu);
+        }
+        if (inv) on = !on;
+      }
+      row.push(on ? "1" : "0");
+      if (on) { if (x < minX) minX = x; if (x > maxX) maxX = x; if (y < minY) minY = y; if (y > maxY) maxY = y; }
+    }
+    grid.push(row);
+  }
+  if (maxX < minX || maxY < minY) {
+    setStatus("⚠️ Could not detect silhouette in image.", "warn");
+    return;
+  }
+  const cropped = [];
+  for (let y = minY; y <= maxY; y++) cropped.push(grid[y].slice(minX, maxX + 1).join(""));
+  customMasks[key] = { w: maxX - minX + 1, h: maxY - minY + 1, rows: cropped, name: fileName };
+
+  // Render live 24x24 silhouette preview right beside filename + Invert button
+  const info = document.getElementById(key + "_logo_info");
+  const clr = document.getElementById(key + "_logo_clr");
+  if (info) {
+    info.innerHTML = "";
+    const pv = document.createElement("canvas");
+    pv.width = 24; pv.height = 24;
+    pv.style.cssText = "vertical-align:middle;border:1px solid var(--border);border-radius:4px;background:#0f172a;margin-right:5px;";
+    const pctx = pv.getContext("2d");
+    const cw = maxX - minX + 1, ch = maxY - minY + 1;
+    const ps = Math.min(22 / cw, 22 / ch);
+    const ox = (24 - cw * ps) / 2, oy = (24 - ch * ps) / 2;
+    pctx.fillStyle = "#facc15";
+    for (let r = 0; r < ch; r++) for (let c = 0; c < cw; c++) {
+      if (cropped[r][c] === "1") pctx.fillRect(ox + c * ps, oy + r * ps, Math.ceil(ps), Math.ceil(ps));
+    }
+    const invBtn = document.createElement("button");
+    invBtn.type = "button";
+    invBtn.className = "btn-sec";
+    invBtn.style.cssText = "padding:1px 6px;font-size:10px;margin-left:6px;";
+    invBtn.textContent = "⇄";
+    invBtn.title = "Invert silhouette";
+    invBtn.onclick = () => {
+      customMaskInv[key] = !customMaskInv[key];
+      if (customMaskImgs[key]) _buildMaskFromImg(customMaskImgs[key].img, customMaskImgs[key].name, key);
+    };
+    info.appendChild(pv);
+    info.appendChild(document.createTextNode(fileName + " (" + cw + "×" + ch + ")"));
+    info.appendChild(invBtn);
+  }
+  if (clr) clr.style.display = "inline-block";
+  drawPreview();
+}
+
+function rasterizeBadgeImage(file, key) {
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = (ev) => {
+    const img = new Image();
+    img.onload = () => {
+      customMaskInv[key] = false;
+      customMaskImgs[key] = { img, name: file.name };
+      _buildMaskFromImg(img, file.name, key);
+    };
+    img.src = ev.target.result;
+  };
+  reader.readAsDataURL(file);
+}
+["sh", "bin", "tc", "lb"].forEach(k => {
+  const btn = document.getElementById(k + "_logo_btn");
+  const inp = document.getElementById(k + "_logo_in");
+  const clr = document.getElementById(k + "_logo_clr");
+  const info = document.getElementById(k + "_logo_info");
+  if (btn && inp) btn.onclick = () => inp.click();
+  if (inp) inp.onchange = (e) => { if (e.target.files && e.target.files[0]) rasterizeBadgeImage(e.target.files[0], k); e.target.value = ""; };
+  if (clr) clr.onclick = () => { customMasks[k] = null; customMaskImgs[k] = null; customMaskInv[k] = false; if (info) info.innerHTML = ""; clr.style.display = "none"; drawPreview(); };
+});
+
 function collectPayload(fmt) {
   const base = { action: "generate", studio: activeTab, format: fmt, pitch_mm: currentPitch };
   if (activeTab === "shadow") {
@@ -3288,6 +3840,9 @@ function collectPayload(fmt) {
       magnet_holes: document.getElementById("sh_mag").checked,
       bin_color: document.getElementById("sh_col_bin").value,
       floor_color: document.getElementById("sh_col_floor").value,
+      badge_text: (document.getElementById("sh_badge_txt") || {}).value || "",
+      badge_icon: (document.getElementById("sh_badge_icon") || {}).value || "none",
+      badge_photo_mask: customMasks.sh || null,
     });
   }
   if (activeTab === "bin") {
@@ -3307,6 +3862,10 @@ function collectPayload(fmt) {
       hsw_mount: document.getElementById("bin_hsw").checked,
       bin_color: document.getElementById("bin_col").value,
       lip_color: document.getElementById("bin_lip_col").value,
+      badge_text: (document.getElementById("bin_badge_txt") || {}).value || "",
+      badge_icon: (document.getElementById("bin_badge_icon") || {}).value || "none",
+      badge_photo_mask: customMasks.bin || null,
+      badge_color: (document.getElementById("bin_badge_col") || {}).value || "#facc15",
     });
   }
   if (activeTab === "tech") {
@@ -3317,6 +3876,11 @@ function collectPayload(fmt) {
       uz: Number(document.getElementById("tc_uz").value || 4),
       efficient_bottom: document.getElementById("tc_eff").checked,
       magnet_holes: document.getElementById("tc_mag").checked,
+      bin_color: (document.getElementById("tc_col_bin") || {}).value || "#1e293b",
+      badge_color: (document.getElementById("tc_badge_col") || {}).value || "#facc15",
+      badge_text: (document.getElementById("tc_badge_txt") || {}).value || "",
+      badge_icon: (document.getElementById("tc_badge_icon") || {}).value || "none",
+      badge_photo_mask: customMasks.tc || null,
     });
   }
   if (activeTab === "labels") {
@@ -3328,6 +3892,7 @@ function collectPayload(fmt) {
       bin_units_x: Number(document.getElementById("lb_ux").value || 1),
       base_color: document.getElementById("lb_col_base").value,
       text_color: document.getElementById("lb_col_txt").value,
+      photo_mask: customMasks.lb || null,
     });
   }
   return Object.assign(base, {
@@ -3350,7 +3915,12 @@ function handleHostMessage(raw) {
       if (d.bed_d_mm) document.getElementById("bp_bd").value = d.bed_d_mm;
       drawPreview();
     } else if (d.type === "result") {
-      setStatus(d.message || "Done!", d.ok ? "ok" : "warn");
+      let _msg = d.message || "Done!";
+      if (_msg === "Settings saved.") {
+        const _d = I18N[resolveLang(document.getElementById("langSelect").value)] || I18N.en;
+        if (_d.status_saved) _msg = _d.status_saved;
+      }
+      setStatus(_msg, d.ok ? "ok" : "warn");
       if (!d.loaded_to_plate && d.b64_data && d.filename) {
         triggerDownload(d.filename, d.b64_data, d.mime || "application/octet-stream");
       }
@@ -3593,24 +4163,30 @@ document.getElementById("langSelect").onchange = (e) => {
   postToBackend({ action: "save_config", ui_language: e.target.value });
 };
 
+function setDarkMode(isDark) {
+  document.documentElement.classList.toggle("dark", !!isDark);
+  document.body.classList.toggle("dark", !!isDark);
+}
 document.getElementById("themeBtn").onclick = () => {
-  document.body.classList.toggle("dark");
+  setDarkMode(!document.body.classList.contains("dark"));
   drawPreview();
 };
 
 document.getElementById("btnLoad3mf").onclick = () => {
-  setStatus("Building watertight .3MF...", "");
+  const _d3 = I18N[resolveLang(document.getElementById("langSelect").value)] || I18N.en;
+  setStatus(_d3.status_build_3mf || "Building watertight .3MF...", "");
   if (!postToBackend(collectPayload("3mf"))) setStatus("Error: OrcaSlicer bridge not available.", "warn");
 };
 document.getElementById("btnLoadStl").onclick = () => {
-  setStatus("Building binary .STL...", "");
+  const _ds = I18N[resolveLang(document.getElementById("langSelect").value)] || I18N.en;
+  setStatus(_ds.status_build_stl || "Building binary .STL...", "");
   if (!postToBackend(collectPayload("stl"))) setStatus("Error: OrcaSlicer bridge not available.", "warn");
 };
 
 // Initial boot
 (function init() {
   if (INIT_STATE.theme === "dark" || (INIT_STATE.theme === "auto" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches)) {
-    document.body.classList.add("dark");
+    setDarkMode(true);
   }
   const initLang = INIT_STATE.ui_language && INIT_STATE.ui_language !== "auto" ? INIT_STATE.ui_language : resolveLang(INIT_STATE.app_lang);
   document.getElementById("langSelect").value = resolveLang(initLang);
@@ -3631,6 +4207,41 @@ document.getElementById("btnLoadStl").onclick = () => {
     }
   }
   drawPreview();
+})();
+
+(function initQuickRecipes() {
+  var bar = document.getElementById('quickRecipes');
+  if (!bar) return;
+  function clickTab(name) {
+    var b = document.querySelector('.tab-btn[data-tab="' + name + '"]');
+    if (b) b.click();
+  }
+  function setVal(id, val) {
+    var el = document.getElementById(id);
+    if (!el) return;
+    if (el.type === 'checkbox') el.checked = !!val;
+    else el.value = String(val);
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  bar.addEventListener('click', function(e) {
+    var btn = e.target.closest('button[data-recipe]');
+    if (!btn) return;
+    var r = btn.getAttribute('data-recipe');
+    if (r === 'eff_2x2') {
+      clickTab('bin');
+      setVal('bin_ux', 2); setVal('bin_uy', 2); setVal('bin_uz', 4);
+      setVal('bin_eff', true); setVal('bin_scoop', true); setVal('bin_lip', true);
+    } else if (r === 'cullenect_1x3') {
+      clickTab('bin');
+      setVal('bin_ux', 1); setVal('bin_uy', 3); setVal('bin_uz', 4);
+      setVal('bin_lmode', 'cullenect'); setVal('bin_eff', true); setVal('bin_lip', true);
+    } else if (r === 'tech_batt') {
+      clickTab('tech');
+    } else if (r === 'drawer_base') {
+      clickTab('base');
+    }
+  });
 })();
 </script>
 </body>
@@ -3682,7 +4293,14 @@ class GridfinityStudioController:
     def handle_message(cls, data: Dict[str, Any], post_fn: Any, cap: Any = None) -> None:
         action = str((data or {}).get("action", "")).strip()
         if action == "save_config":
-            GridfinityConfigStore.save(data, cap)
+            saved = GridfinityConfigStore.save(data, cap)
+            if "auto_open_dock" in (data or {}):
+                if saved.get("auto_open_dock", True):
+                    cls._dock_closed_by_user = False
+                    cls.open_or_show_dock_panel(cap)
+                else:
+                    cls._dock_closed_by_user = True
+                    cls.close_dock_panel()
             post_fn(json.dumps({"type": "result", "ok": True, "message": "Settings saved."}))
             return
         if action != "generate":
@@ -3709,6 +4327,9 @@ class GridfinityStudioController:
                     multicolor_floor=bool(data.get("multicolor_floor", True)),
                     bin_color=str(data.get("bin_color", "#1E293B")),
                     floor_color=str(data.get("floor_color", "#EF4444")),
+                    badge_text=str(data.get("badge_text", "")),
+                    badge_icon=str(data.get("badge_icon", "none")),
+                    badge_photo_mask=data.get("badge_photo_mask"),
                 )
                 fname = f"gridfinity_shadowboard_{meta['ux']}x{meta['uy']}x{meta['uz']}u.{fmt}"
             elif studio == "tech":
@@ -3721,6 +4342,10 @@ class GridfinityStudioController:
                     efficient_bottom=bool(data.get("efficient_bottom", True)),
                     magnet_holes=bool(data.get("magnet_holes", False)),
                     bin_color=str(data.get("bin_color", "#1E293B")),
+                    badge_text=str(data.get("badge_text", "")),
+                    badge_icon=str(data.get("badge_icon", "none")),
+                    badge_photo_mask=data.get("badge_photo_mask"),
+                    badge_color=str(data.get("badge_color", "#FACC15")),
                 )
                 fname = f"gridfinity_{meta['organizer_type']}_{meta['ux']}x{meta['uy']}x{meta['uz']}u.{fmt}"
             elif studio == "labels":
@@ -3732,6 +4357,7 @@ class GridfinityStudioController:
                     pitch_mm=pitch,
                     base_color=str(data.get("base_color", "#111827")),
                     text_color=str(data.get("text_color", "#FACC15")),
+                    photo_mask=data.get("photo_mask"),
                 )
                 fname = f"gridfinity_labels_{meta['count']}x_{meta['label_style']}.{fmt}"
             elif studio == "base":
@@ -3765,6 +4391,10 @@ class GridfinityStudioController:
                     multicolor_lip=bool(data.get("multicolor_lip", False)),
                     bin_color=str(data.get("bin_color", "#2563EB")),
                     lip_color=str(data.get("lip_color", "#FACC15")),
+                    badge_text=str(data.get("badge_text", "")),
+                    badge_icon=str(data.get("badge_icon", "none")),
+                    badge_photo_mask=data.get("badge_photo_mask"),
+                    badge_color=str(data.get("badge_color", "#FACC15")),
                 )
                 fname = f"gridfinity_bin_{meta['ux']}x{meta['uy']}x{meta['uz']}u.{fmt}"
 
@@ -3783,20 +4413,18 @@ class GridfinityStudioController:
             else:
                 raw = export_multicolor_3mf_bytes(parts, group_aligned_assembly=group_asm)
 
-            loaded, detail = _import_bytes_to_plate(raw, fname)
             extra_tip = " · Press A (Arrange) in OrcaSlicer for multi-plate" if (studio == "base" and meta.get("tile_count", 1) > 1) else ""
             msg = f"✅ {fname} ({meta.get('triangles', 0):,} tris · {meta.get('volume_cm3', 0)} cm³){extra_tip}"
             resp: Dict[str, Any] = {
                 "type": "result",
                 "ok": True,
-                "loaded_to_plate": loaded,
+                "loaded_to_plate": False,
                 "filename": fname,
                 "mime": "application/vnd.ms-package.3dmanufacturing-3dmodel+xml" if fmt == "3mf" else "application/octet-stream",
-                "message": msg if loaded else f"{msg} — downloaded / saved to {detail}",
+                "message": msg,
+                "b64_data": base64.b64encode(raw).decode("ascii"),
                 "meta": meta,
             }
-            if not loaded and len(raw) <= 6 * 1024 * 1024:
-                resp["b64_data"] = base64.b64encode(raw).decode("ascii")
             post_fn(json.dumps(resp))
         except Exception as exc:
             post_fn(json.dumps({"type": "result", "ok": False, "message": f"Error: {exc}"}))
@@ -3882,6 +4510,11 @@ class OrcaGridfinityPageCapability(_PagesBase):
     def on_message(self, payload: Any) -> None:
         data = json.loads(payload) if isinstance(payload, str) else (payload or {})
         GridfinityStudioController.handle_message(data, getattr(self, "post_message", lambda _m: None), cap=self)
+    def on_config_message(self, payload: Any) -> None:
+        self.on_message(payload)
+    def on_config_changed(self, cfg: Any = None) -> None:
+        if isinstance(cfg, dict):
+            GridfinityStudioController.handle_message({"action": "save_config", **cfg}, lambda _m: None, cap=self)
 
 
 class OrcaGridfinityScriptCapability(_ScriptBase):
@@ -3900,6 +4533,14 @@ class OrcaGridfinityScriptCapability(_ScriptBase):
     def on_lifecycle_event(self, event: Any, ctx: Any = None) -> None:
         GridfinityStudioController.maybe_auto_open_dock(self)
         GridfinityStudioController.push_host_bed_update()
+    def on_message(self, payload: Any) -> None:
+        data = json.loads(payload) if isinstance(payload, str) else (payload or {})
+        GridfinityStudioController.handle_message(data, getattr(self, "post_message", lambda _m: None), cap=self)
+    def on_config_message(self, payload: Any) -> None:
+        self.on_message(payload)
+    def on_config_changed(self, cfg: Any = None) -> None:
+        if isinstance(cfg, dict):
+            GridfinityStudioController.handle_message({"action": "save_config", **cfg}, lambda _m: None, cap=self)
     def on_unload(self) -> None:
         GridfinityStudioController._shutting_down = True
         GridfinityStudioController.close_dock_panel()

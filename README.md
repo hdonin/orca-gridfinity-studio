@@ -1,13 +1,10 @@
-# Orca Gridfinity Studio — v1.1.0
+# Orca Gridfinity Studio v1.2.0
 
-100% offline parametric **Gridfinity** generator for **OrcaSlicer 2.5+** — 5 watertight studios, **Low risk**.
+100% offline parametric Gridfinity Studio for OrcaSlicer 2.5+ — Smart Bins with **Efficient Bottoms** & **Cullenect label slots**, Photo-to-Shadowboard tool organizers, Multicolor `.3MF` Labels, **Drawer-to-Bed Auto-Split Dovetail Baseplates** (`rectpack` multi-bed nesting), and Battery/SD/USB Tech Organizers.
 
-## What's New in v1.1.0
-- **Battery Organizer Bins**: Auto-packed `AA`, `AAA`, `AA + AAA Mixed`, `18650`, and `CR2032` coin cell bins (`1×1` to `4×4`, `42 mm` / `21 mm` Half-Grid).
-- **SD / MicroSD / USB-A / USB-C Organizer Bins**: Precision card & dongle slots with authentic Gridfinity feet, Efficient Bottom, and magnet holes.
+## What's New in v1.2.0
+- **UX 2.0 Quick Start Recipes Bar**: 1-click presets (*2x2 Efficient Bin*, *1x3 Cullenect Label Bin*, *AA/AAA Battery Organizer*, *Drawer Dovetail Baseplate*) right at the top of the Studio.
+- **Zero-Popup Audit-Hook Hardening**: Preloaded `encodings.cp437`, `xml.etree.ElementTree`, and `copy` at startup for 0 runtime file-open audit hooks across Windows, macOS, and Linux.
 
-## All 5 Studios Included
-1. Photo-to-Shadowboard Custom Tool Bins · 2. Smart Bins (42 mm / 21 mm Half-Grid, Efficient Bottom, Cullenect, HSW) · 3. Multicolor `.3MF` Batch Labels · 4. Drawer-to-Bed Auto-Split Baseplates (`rectpack` multi-bed nesting) (Dovetail) · 5. Battery & SD/USB Tech Organizer Bins.
-
-### More Offline Low-Risk Plugins by SevenLabs 3D (`@sevenlabs3d`)
-- **Orca AI Optimizer Pro** · **Orca Customizer Studio** · **Orca Mechanical Parts Studio** · **Orca Honeycomb Storage Wall (HSW) Studio** · **Orca Image to 3MF Studio** · **Orca Keycap & Clicker Studio**
+## License
+MIT License — SevenLabs 3D (`@sevenlabs3d`)
