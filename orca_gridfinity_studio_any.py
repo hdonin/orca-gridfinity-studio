@@ -1180,7 +1180,7 @@ def _add_front_wall_badge_to_mesh(
     txt = str(badge_text or "").strip()
     ic = str(badge_icon or "none").strip().lower()
     has_photo = isinstance(badge_photo_mask, dict) and bool(badge_photo_mask.get("rows"))
-    has_icon = (not has_photo) and (ic in _WORKSHOP_ICONS)
+    has_icon = ic in _WORKSHOP_ICONS
     if not txt and not has_photo and not has_icon:
         return False
     margin_x = max(2.2, corner_r + 1.2)
@@ -1195,7 +1195,24 @@ def _add_front_wall_badge_to_mesh(
     z0_loc = 0.0
     z1_loc = 0.25 + max(0.45, min(1.4, float(relief_mm)))
 
-    if (has_photo or has_icon) and txt:
+    if has_photo and has_icon and txt:
+        # Photo on left + Text centered + Icon on right
+        vis_sz = min(usable_h * 0.76, usable_w * 0.22, 16.5)
+        gap = max(1.8, vis_sz * 0.18)
+        left_x = bx0 + margin_x
+        right_x = bx1 - margin_x
+        _add_photo_mask_to_mesh(tmp, badge_photo_mask, left_x + vis_sz * 0.5, cy_all, vis_sz, vis_sz, z0_loc, z1_loc)
+        _add_workshop_icon_to_mesh(tmp, ic, right_x - vis_sz * 0.5, cy_all, vis_sz, z0_loc, z1_loc)
+        txt_x0 = left_x + vis_sz + gap
+        txt_x1 = right_x - vis_sz - gap
+        txt_w = max(8.0, txt_x1 - txt_x0)
+        _add_vector_text_to_mesh(tmp, txt, 0.5 * (txt_x0 + txt_x1), cy_all, txt_w, min(usable_h * 0.56, 11.5), z0_loc, z1_loc)
+    elif has_photo and has_icon:
+        vis_sz = min(usable_h * 0.78, usable_w * 0.36, 18.0)
+        gap = max(2.5, vis_sz * 0.25)
+        _add_photo_mask_to_mesh(tmp, badge_photo_mask, cx_all - (vis_sz + gap) * 0.5, cy_all, vis_sz, vis_sz, z0_loc, z1_loc)
+        _add_workshop_icon_to_mesh(tmp, ic, cx_all + (vis_sz + gap) * 0.5, cy_all, vis_sz, z0_loc, z1_loc)
+    elif (has_photo or has_icon) and txt:
         vis_sz = min(usable_h * 0.78, usable_w * 0.28, 18.0)
         gap = max(2.0, vis_sz * 0.22)
         left_x = bx0 + margin_x
@@ -1277,9 +1294,16 @@ class GridfinityEngine:
         pitch_mm: float,
         efficient_bottom: bool = False,
         magnet_holes: bool = False,
+        recess_floor_wall: float = 0.0,
+        bin_inner_bounds: Optional[Tuple[float, float, float, float]] = None,
     ) -> float:
         """
         Build authentic Gridfinity stepped base feet for ux x uy grid cells.
+        Supports:
+          - 6x2 mm corner magnet holes (both with and without efficient_bottom)
+          - Lightweight hollowed underside feet (efficient_bottom=True)
+          - True Efficient Floor (recess_floor_wall > 0): drops each cell's inner floor
+            into the foot cavity while preserving safe solid clearance over magnet pockets.
         Returns foot_top_z (where the main bin body begins).
         """
         foot_h, h1, h2, h3, inset_bot = GridfinityEngine._foot_profile(pitch_mm)
@@ -1289,6 +1313,8 @@ class GridfinityEngine:
         r_top = min(3.75 * scale, pitch_mm * 0.14)
         r_mid = max(0.8, r_top - mid_inset * 0.65)
         r_bot = max(0.4, r_mid - h1 * 0.6)
+        use_recess = bool(efficient_bottom and recess_floor_wall > 0.0)
+        fwall = max(1.2, min(float(recess_floor_wall or 1.6), 1.8))
 
         for gx in range(ux):
             for gy in range(uy):
@@ -1299,8 +1325,62 @@ class GridfinityEngine:
 
                 bx0, by0, bx1, by1 = cx0 + inset_bot, cy0 + inset_bot, cx1 - inset_bot, cy1 - inset_bot
                 mx0, my0, mx1, my1 = cx0 + mid_inset, cy0 + mid_inset, cx1 - mid_inset, cy1 - mid_inset
+                can_mag = bool(magnet_holes and (bx1 - bx0) >= 16.0 and (by1 - by0) >= 16.0)
+                mag_r = 3.12  # 6.24mm print-friendly hole for 6x2mm magnets
+                mag_depth = min(2.2, h1 + h2)
 
-                if efficient_bottom:
+                # Optional True Efficient Floor inner pocket ring for this cell
+                cav_ring = None
+                if use_recess:
+                    rx0, ry0 = mx0 + fwall, my0 + fwall
+                    rx1, ry1 = mx1 - fwall, my1 - fwall
+                    if bin_inner_bounds is not None:
+                        rx0 = max(rx0, bin_inner_bounds[0] + 0.4)
+                        ry0 = max(ry0, bin_inner_bounds[1] + 0.4)
+                        rx1 = min(rx1, bin_inner_bounds[2] - 0.4)
+                        ry1 = min(ry1, bin_inner_bounds[3] - 0.4)
+                    if (rx1 - rx0) >= 6.0 and (ry1 - ry0) >= 6.0:
+                        cav_ring = rounded_rect_ring(rx0, ry0, rx1, ry1, max(0.5, r_mid - fwall * 0.6), 4)
+
+                if can_mag:
+                    off = min(4.8, (bx1 - bx0) * 0.24)
+                    m_centers = [
+                        (bx0 + off, by0 + off),
+                        (bx1 - off, by0 + off),
+                        (bx1 - off, by1 - off),
+                        (bx0 + off, by1 - off),
+                    ]
+                    holes = [circle_ring(mcx, mcy, mag_r, 14) for mcx, mcy in m_centers]
+                    # When efficient_bottom is also active (non-recessed studios), add a safe central cutout
+                    if efficient_bottom and not cav_ring:
+                        c_margin = off + mag_r + 1.4
+                        if (bx1 - bx0) - 2.0 * c_margin >= 4.5 and (by1 - by0) - 2.0 * c_margin >= 4.5:
+                            holes.append(rounded_rect_ring(
+                                bx0 + c_margin, by0 + c_margin, bx1 - c_margin, by1 - c_margin, 0.8, 4
+                            ))
+                    outer_m = rounded_rect_ring(mx0, my0, mx1, my1, r_mid, 4)
+                    mb.add_polygon_prism(outer_m, 0.0, mag_depth, holes=holes)
+                    if cav_ring is not None and foot_h > mag_depth + 1.2:
+                        # Solid roof over 2.2mm magnet pockets, then hollow recessed foot wall up to foot_h
+                        roof_z = min(foot_h - 1.0, mag_depth + 1.0)
+                        mb.add_polygon_prism(outer_m, mag_depth, roof_z)
+                        outer_c = rounded_rect_ring(cx0, cy0, cx1, cy1, r_top, 4)
+                        mb.add_polygon_prism(outer_c, roof_z, foot_h, holes=[cav_ring])
+                    elif foot_h > mag_depth:
+                        mb.add_frustum_rect(mx0, my0, mx1, my1, mag_depth, cx0, cy0, cx1, cy1, foot_h, r_mid, r_top)
+                elif cav_ring is not None:
+                    # True Efficient Floor without magnets: solid 1.6mm floor inside foot, hollow walls above
+                    floor_z = min(foot_h - 1.4, max(1.4, 1.6 * scale))
+                    mb.add_frustum_rect(bx0, by0, bx1, by1, 0.0, mx0, my0, mx1, my1, h1, r_bot, r_mid)
+                    if floor_z > h1:
+                        mb.add_frustum_rect(mx0, my0, mx1, my1, h1, mx0, my0, mx1, my1, floor_z, r_mid, r_mid)
+                    outer_m = rounded_rect_ring(mx0, my0, mx1, my1, r_mid, 4)
+                    outer_c = rounded_rect_ring(cx0, cy0, cx1, cy1, r_top, 4)
+                    z_mid = max(floor_z, h1 + h2)
+                    if z_mid > floor_z + 0.05:
+                        mb.add_polygon_prism(outer_m, floor_z, z_mid, holes=[cav_ring])
+                    mb.add_polygon_prism(outer_c, z_mid, foot_h, holes=[cav_ring])
+                elif efficient_bottom:
                     # Lightweight hollowed underside foot (saves ~25-38% filament & print time)
                     shell = max(1.3, 1.6 * scale)
                     outer_bot = rounded_rect_ring(bx0, by0, bx1, by1, r_bot, 4)
@@ -1317,26 +1397,10 @@ class GridfinityEngine:
                     # Upper 45° transition bridge to full cell footprint
                     mb.add_frustum_rect(mx0, my0, mx1, my1, h1 + h2, cx0, cy0, cx1, cy1, foot_h, r_mid, r_top)
                 else:
-                    # Solid base foot (with optional 6x2mm corner magnet pockets)
-                    if magnet_holes and (bx1 - bx0) >= 16.0 and (by1 - by0) >= 16.0:
-                        mag_r = 3.12  # 6.24mm print-friendly hole for 6x2mm magnets
-                        mag_depth = min(2.2, h1 + h2)
-                        off = min(4.8, (bx1 - bx0) * 0.24)
-                        m_centers = [
-                            (bx0 + off, by0 + off),
-                            (bx1 - off, by0 + off),
-                            (bx1 - off, by1 - off),
-                            (bx0 + off, by1 - off),
-                        ]
-                        holes = [circle_ring(mcx, mcy, mag_r, 14) for mcx, mcy in m_centers]
-                        outer_m = rounded_rect_ring(mx0, my0, mx1, my1, r_mid, 4)
-                        mb.add_polygon_prism(outer_m, 0.0, mag_depth, holes=holes)
-                        if foot_h > mag_depth:
-                            mb.add_frustum_rect(mx0, my0, mx1, my1, mag_depth, cx0, cy0, cx1, cy1, foot_h, r_mid, r_top)
-                    else:
-                        mb.add_frustum_rect(bx0, by0, bx1, by1, 0.0, mx0, my0, mx1, my1, h1, r_bot, r_mid)
-                        mb.add_frustum_rect(mx0, my0, mx1, my1, h1, mx0, my0, mx1, my1, h1 + h2, r_mid, r_mid)
-                        mb.add_frustum_rect(mx0, my0, mx1, my1, h1 + h2, cx0, cy0, cx1, cy1, foot_h, r_mid, r_top)
+                    # Solid base foot
+                    mb.add_frustum_rect(bx0, by0, bx1, by1, 0.0, mx0, my0, mx1, my1, h1, r_bot, r_mid)
+                    mb.add_frustum_rect(mx0, my0, mx1, my1, h1, mx0, my0, mx1, my1, h1 + h2, r_mid, r_mid)
+                    mb.add_frustum_rect(mx0, my0, mx1, my1, h1 + h2, cx0, cy0, cx1, cy1, foot_h, r_mid, r_top)
         return foot_h
 
     @staticmethod
@@ -1723,8 +1787,42 @@ class GridfinityEngine:
         corner_r = min(3.75, pitch * 0.14)
 
         mb_bin = MeshBuilder()
-        foot_h = GridfinityEngine._add_gridfinity_feet(mb_bin, ux, uy, pitch, efficient_bottom, magnet_holes)
-        floor_thick = 1.4 if efficient_bottom else 2.2
+        bin_in = (bx0 + wall, by0 + wall, bx1 - wall, by1 - wall)
+        foot_h = GridfinityEngine._add_gridfinity_feet(
+            mb_bin, ux, uy, pitch, efficient_bottom, magnet_holes,
+            recess_floor_wall=(wall if efficient_bottom else 0.0),
+            bin_inner_bounds=bin_in,
+        )
+        # Compute cell pocket rings for True Efficient Floor (drops floor into grid foot cavities)
+        scale = max(0.55, min(1.0, pitch / 42.0))
+        mid_inset = round(2.15 * scale, 3)
+        clr_half = GF_BIN_CLEARANCE * 0.5
+        r_top = min(3.75 * scale, pitch * 0.14)
+        r_mid = max(0.8, r_top - mid_inset * 0.65)
+        fwall = max(1.2, min(wall, 1.8))
+        recess_holes = []
+        if efficient_bottom:
+            for gx in range(ux):
+                for gy in range(uy):
+                    cx0 = gx * pitch + clr_half
+                    cy0 = gy * pitch + clr_half
+                    cx1 = (gx + 1) * pitch - clr_half
+                    cy1 = (gy + 1) * pitch - clr_half
+                    rx0 = max(cx0 + mid_inset + fwall, bin_in[0] + 0.4)
+                    ry0 = max(cy0 + mid_inset + fwall, bin_in[1] + 0.4)
+                    rx1 = min(cx1 - mid_inset - fwall, bin_in[2] - 0.4)
+                    ry1 = min(cy1 - mid_inset - fwall, bin_in[3] - 0.4)
+                    if (rx1 - rx0) >= 6.0 and (ry1 - ry0) >= 6.0:
+                        recess_holes.append(rounded_rect_ring(rx0, ry0, rx1, ry1, max(0.5, r_mid - fwall * 0.6), 4))
+
+        _, h1_f, h2_f, _, inset_bot_f = GridfinityEngine._foot_profile(pitch)
+        can_mag_bin = bool(magnet_holes and (pitch - GF_BIN_CLEARANCE - 2.0 * inset_bot_f) >= 16.0)
+        recess_floor_z = (
+            min(foot_h - 1.0, min(2.2, h1_f + h2_f) + 1.0)
+            if can_mag_bin
+            else min(foot_h - 1.4, max(1.4, 1.6 * scale))
+        )
+        floor_thick = 1.0 if (efficient_bottom and recess_holes) else (1.4 if efficient_bottom else 2.2)
         floor_top_z = foot_h + floor_thick
         body_top_z = max(floor_top_z + 5.0, uz * GF_UNIT_Z)
 
@@ -1732,22 +1830,26 @@ class GridfinityEngine:
         inner = rounded_rect_ring(
             bx0 + wall, by0 + wall, bx1 - wall, by1 - wall, max(0.5, corner_r - wall * 0.7), 4
         )
-        # Solid floor slab + hollow upper walls
-        mb_bin.add_polygon_prism(outer, foot_h, floor_top_z)
+        # True Efficient Floor: perforated bridge slab leaves cell cavities open down to recess_floor_z
+        if efficient_bottom and recess_holes:
+            mb_bin.add_polygon_prism(outer, foot_h, floor_top_z, holes=recess_holes)
+        else:
+            mb_bin.add_polygon_prism(outer, foot_h, floor_top_z)
         mb_bin.add_polygon_prism(outer, floor_top_z, body_top_z, holes=[inner])
 
-        # Internal dividers
+        # Internal dividers (extend down to recess_floor_z when True Efficient Floor is active)
         div_w = max(1.0, wall * 0.8)
+        div_z0 = recess_floor_z if (efficient_bottom and recess_holes) else floor_top_z
         inner_w = (bx1 - bx0) - 2.0 * wall
         inner_d = (by1 - by0) - 2.0 * wall
         if div_x > 1:
             for i in range(1, div_x):
                 dx = (bx0 + wall) + inner_w * (i / div_x)
-                mb_bin.add_box(dx - div_w * 0.5, by0 + wall * 0.6, floor_top_z, dx + div_w * 0.5, by1 - wall * 0.6, body_top_z - 0.6)
+                mb_bin.add_box(dx - div_w * 0.5, by0 + wall * 0.6, div_z0, dx + div_w * 0.5, by1 - wall * 0.6, body_top_z - 0.6)
         if div_y > 1:
             for j in range(1, div_y):
                 dy = (by0 + wall) + inner_d * (j / div_y)
-                mb_bin.add_box(bx0 + wall * 0.6, dy - div_w * 0.5, floor_top_z, bx1 - wall * 0.6, dy + div_w * 0.5, body_top_z - 0.6)
+                mb_bin.add_box(bx0 + wall * 0.6, dy - div_w * 0.5, div_z0, bx1 - wall * 0.6, dy + div_w * 0.5, body_top_z - 0.6)
 
         # Front finger scoop ramp (for easy small-part retrieval)
         if scoop and (body_top_z - floor_top_z) >= 10.0 and inner_d >= 14.0:
@@ -1831,6 +1933,8 @@ class GridfinityEngine:
             "triangles": total_tris,
             "volume_cm3": total_vol,
             "efficient_bottom": bool(efficient_bottom),
+            "efficient_floor_z": round(recess_floor_z if (efficient_bottom and recess_holes) else floor_top_z, 2),
+            "magnet_holes": bool(magnet_holes),
             "label_mode": label_mode,
             "hsw_plugs": hsw_plugs,
             "multicolor": bool(stacking_lip and multicolor_lip),
@@ -2513,6 +2617,7 @@ def _import_bytes_to_plate(raw_bytes: bytes, filename: str) -> Tuple[bool, str]:
     return False, out_path
 
 
+
 class GridfinityConfigStore:
     _cache: Dict[str, Any] = {
         "ui_language": "auto",
@@ -2520,6 +2625,8 @@ class GridfinityConfigStore:
         "default_pitch_mm": 42.0,
         "default_clearance_mm": 1.0,
         "auto_open_dock": True,
+        "export_mode": "download",
+        "custom_export_dir": "",
     }
 
     @classmethod
@@ -2529,7 +2636,8 @@ class GridfinityConfigStore:
                 fn = getattr(cap, meth, None)
                 if callable(fn):
                     try:
-                        data = fn()
+                        raw_cfg = fn()
+                        data = json.loads(raw_cfg) if isinstance(raw_cfg, str) and raw_cfg.strip() else raw_cfg
                         if isinstance(data, dict):
                             cls._cache.update({k: v for k, v in data.items() if k in cls._cache})
                     except Exception:
@@ -2547,9 +2655,12 @@ class GridfinityConfigStore:
                 fn = getattr(cap, meth, None)
                 if callable(fn):
                     try:
-                        fn(dict(cls._cache))
+                        fn(json.dumps(dict(cls._cache), ensure_ascii=False))
                     except Exception:
-                        pass
+                        try:
+                            fn(dict(cls._cache))
+                        except Exception:
+                            pass
                     break
         return dict(cls._cache)
 
@@ -2609,6 +2720,16 @@ button{background:var(--accent);color:#fff;border:0;border-radius:8px;padding:8p
     <option value="true">Active (Auto-open right sidebar)</option>
     <option value="false">Inactive (Full Page tab only)</option>
   </select>
+  <label>Export Destination (.3MF / .STL)</label>
+  <select id="export_mode">
+    <option value="download">Instant Download (Default · Zero Pop-ups)</option>
+    <option value="custom_dir">Save Directly to Custom Folder</option>
+  </select>
+  <div id="customDirWrap" style="display:none">
+    <label>Custom Export Folder Path</label>
+    <input type="text" id="custom_export_dir" placeholder="e.g. D:\3DPrints\Gridfinity or ~/Gridfinity">
+    <div class="note" style="margin:-6px 0 10px">Files will be saved directly into this folder (falls back to instant download if unavailable).</div>
+  </div>
   <button id="saveBtn">Save Settings</button>
   <div id="status" class="note" style="margin-top:8px"></div>
 </div>
@@ -2623,14 +2744,27 @@ document.getElementById("ui_language").value = INIT.ui_language || "auto";
 document.getElementById("theme").value = INIT.theme || "auto";
 document.getElementById("default_pitch_mm").value = String(INIT.default_pitch_mm || 42);
 document.getElementById("auto_open_dock").value = (INIT.auto_open_dock === false) ? "false" : "true";
+document.getElementById("export_mode").value = INIT.export_mode || "download";
+document.getElementById("custom_export_dir").value = INIT.custom_export_dir || "";
+function syncExportDirVisibility() {
+  document.getElementById("customDirWrap").style.display =
+    (document.getElementById("export_mode").value === "custom_dir") ? "block" : "none";
+}
+document.getElementById("export_mode").onchange = syncExportDirVisibility;
+syncExportDirVisibility();
 document.getElementById("saveBtn").onclick = () => {
   const payload = {
     action: "save_config",
     ui_language: document.getElementById("ui_language").value,
     theme: document.getElementById("theme").value,
     default_pitch_mm: parseFloat(document.getElementById("default_pitch_mm").value) || 42.0,
-    auto_open_dock: document.getElementById("auto_open_dock").value === "true"
+    auto_open_dock: document.getElementById("auto_open_dock").value === "true",
+    export_mode: document.getElementById("export_mode").value,
+    custom_export_dir: document.getElementById("custom_export_dir").value.trim()
   };
+  if (window.orca && typeof window.orca.saveConfig === "function") {
+    try { window.orca.saveConfig(payload); } catch (e) {}
+  }
   if (window.orca && window.orca.postMessage) window.orca.postMessage(JSON.stringify(payload));
   else if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.orca) window.webkit.messageHandlers.orca.postMessage(JSON.stringify(payload));
   document.getElementById("status").textContent = "Saved!";
@@ -2710,7 +2844,20 @@ body {
   background:var(--canvas-bg); border:1px solid var(--border); border-radius:10px;
   padding:6px; margin-bottom:8px; position:relative;
 }
-#previewCanvas { width:100%; height:clamp(185px, 24vh, 240px); display:block; border-radius:6px; }
+#previewCanvas { width:100%; height:clamp(195px, 26vh, 250px); display:block; border-radius:6px; touch-action:none; }
+#previewCanvas.mode-3d { cursor:grab; }
+#previewCanvas.mode-3d.dragging { cursor:grabbing; }
+.pv-bar {
+  display:flex; justify-content:flex-end; align-items:center; gap:4px;
+  position:absolute; top:10px; right:10px; z-index:4;
+}
+.pv-btn {
+  border:1px solid var(--border); background:var(--surface); color:var(--fg);
+  border-radius:6px; padding:3px 7px; font-size:10.5px; font-weight:600;
+  cursor:pointer; opacity:0.92; transition:all 0.12s;
+}
+.pv-btn:hover { opacity:1; border-color:var(--accent); color:var(--accent); }
+.pv-btn.active { background:var(--accent); color:#fff; border-color:var(--accent); opacity:1; }
 .preview-meta {
   display:flex; justify-content:space-between; align-items:center;
   font-size:11px; color:var(--muted); margin-top:4px; padding:0 2px;
@@ -2808,7 +2955,13 @@ input[type="range"] { width:100%; }
 </div>
 
 <div class="preview-wrap">
-  <canvas id="previewCanvas" width="380" height="185"></canvas>
+  <div class="pv-bar">
+    <button type="button" class="pv-btn active" id="pvBtn3d" data-i18n="pv_3d">◈ 3D</button>
+    <button type="button" class="pv-btn" id="pvBtn2d" data-i18n="pv_2d">📐 2D</button>
+    <button type="button" class="pv-btn" id="pvBtnBot" data-i18n="pv_bottom">🧲 Bottom</button>
+    <button type="button" class="pv-btn" id="pvBtnReset" data-i18n="pv_reset">↺</button>
+  </div>
+  <canvas id="previewCanvas" class="mode-3d" width="380" height="200"></canvas>
   <div class="preview-meta">
     <span id="previewTitle">Preview</span>
     <span id="previewDim">—</span>
@@ -3028,6 +3181,13 @@ input[type="range"] { width:100%; }
 
   </div>
 </div>
+<div style="display:flex;gap:6px;align-items:center;margin-top:8px;flex-wrap:wrap">
+  <select id="exportModeSel" style="flex:1;min-width:165px;font-size:11.5px;padding:5px 8px" title="Export Destination">
+    <option value="download" data-i18n="exp_download">⬇ Instant Download (Default)</option>
+    <option value="custom_dir" data-i18n="exp_folder">📁 Save to Custom Folder</option>
+  </select>
+  <input type="text" id="exportDirInput" placeholder="e.g. D:\3DPrints\Gridfinity" style="flex:1.4;min-width:170px;font-size:11.5px;padding:5px 8px;display:none">
+</div>
 <div class="actions">
   <button class="btn-primary" id="btnLoad3mf" data-i18n="btn_load_3mf">🚀 Export .3MF (AMS/ACE)</button>
   <button class="btn-sec" id="btnLoadStl" data-i18n="btn_load_stl">STL</button>
@@ -3039,7 +3199,7 @@ input[type="range"] { width:100%; }
 const INIT_STATE = __INIT_STATE_JSON__;
 
 const I18N = {
-  en: { tab_tech: "🔋 Batteries/SD", lbl_tech_type: "Organizer Type", 
+  en: { exp_download:"⬇ Instant Download (Default)", exp_ask:"📂 Ask Where to Save (Save As)", exp_folder:"📁 Save to Custom Folder", pv_3d:"◈ 3D", pv_2d:"📐 2D", pv_bottom:"🧲 Bottom", pv_reset:"↺", pv_hint:"Drag to orbit · Scroll to zoom", tab_tech: "🔋 Batteries/SD", lbl_tech_type: "Organizer Type", 
     lbl_rot:"Rotation (°)", 
     tab_shadow:"📷 Shadowboard", tab_bin:"📦 Smart Bins", tab_labels:"🏷️ .3MF Labels", tab_base:"🧩 Auto-Split",
     lbl_pitch:"Grid Pitch (42mm Standard · 21mm Half-Grid · Custom)",
@@ -3057,7 +3217,7 @@ const I18N = {
     lbl_bp_style:"Baseplate Style", chk_pad:"Auto Edge Padding (exact drawer fit)", chk_dove:"Interlocking Dovetail Split Joints",
     btn_load_3mf:"🚀 Export .3MF (AMS/ACE)", btn_load_stl:"STL", qr_label:"Quick Start:", qr_eff_2x2:"2×2 Efficient Bin", qr_cullenect_1x3:"1×3 Cullenect Label Bin", qr_tech_batt:"AA/AAA Battery Organizer", qr_drawer_base:"Drawer Dovetail Baseplate", status_ready:"Ready · 100% offline pure Python + NumPy engine.", status_saved:"Settings saved.", lbl_front_custom:"Front Wall Personalization (Text · Icon · Logo/Photo)", lbl_badge_col:"Front Badge Color (.3MF)", btn_custom_logo:"🖼️ Custom Logo / Photo (optional)", lbl_w_xu:"Width (X u)", lbl_d_yu:"Depth (Y u)", lbl_h_zu:"Height (Z u)", opt_angled_45:"45° Angled Tab (Support-Free)", opt_cullenect_rail:"Cullenect Snap-Fit Rail", opt_flat_tab:"Flat Label Tab", opt_none:"None", opt_lb_cullenect:"Cullenect Snap-Fit", opt_lb_tab:"Standard Tab Insert", opt_lb_drawer:"Magnetic Drawer Plate", opt_bp_skel:"Lightweight Skeleton", opt_bp_solid:"Solid + 6×2 mm Magnet Pockets", opt_tc_aa_aaa:"AA + AAA Mixed Battery Bin", opt_tc_aa:"AA Batteries Only (Ø 15.1 mm)", opt_tc_aaa:"AAA Batteries Only (Ø 11.3 mm)", opt_tc_18650:"18650 Li-Ion Cells (Ø 19.3 mm)", opt_tc_cr2032:"CR2032 Coin Cell Slots", opt_tc_sd_usb:"SD + MicroSD + USB-A / USB-C", ic_none:"No Icon", ic_screw:"Screw", ic_bolt:"Bolt", ic_hex:"Hex Nut", ic_wrench:"Wrench", ic_drill:"Drill Bit", ic_sd:"SD Card", ic_usb:"USB", ic_battery:"Battery", ic_chip:"Electronics", ic_scissors:"Cutters", status_build_3mf:"Building watertight .3MF...", status_build_stl:"Building binary .STL..."
   },
-  pt: { tab_tech: "🔋 Pilhas/SD", lbl_tech_type: "Tipo de Organizador", 
+  pt: { exp_download:"⬇ Download Instantâneo (Padrão)", exp_ask:"📂 Perguntar Onde Salvar (Salvar Como)", exp_folder:"📁 Salvar em Pasta Fixa", pv_3d:"◈ 3D", pv_2d:"📐 2D", pv_bottom:"🧲 Base", pv_reset:"↺", pv_hint:"Arraste para girar · Scroll para zoom", tab_tech: "🔋 Pilhas/SD", lbl_tech_type: "Tipo de Organizador", 
     lbl_rot:"Rotação (°)", 
     tab_shadow:"📷 Shadowboard", tab_bin:"📦 Smart Bins", tab_labels:"🏷️ Etiquetas .3MF", tab_base:"🧩 Auto-Split",
     lbl_pitch:"Passo da Grade (42mm Padrão · 21mm Meia-Grade · Custom)",
@@ -3075,7 +3235,7 @@ const I18N = {
     lbl_bp_style:"Tipo de Baseplate", chk_pad:"Preenchimento de Borda (encaixe exato)", chk_dove:"Encaixes Dovetail nas Divisões",
     btn_load_3mf:"🚀 Exportar .3MF (AMS/ACE)", btn_load_stl:"STL", qr_label:"Início Rápido:", qr_eff_2x2:"Bin Econômico 2×2", qr_cullenect_1x3:"Bin Etiqueta Cullenect 1×3", qr_tech_batt:"Organizador Pilhas AA/AAA", qr_drawer_base:"Baseplate Gaveta Dovetail", status_ready:"Pronto · Motor 100% offline em Python + NumPy.", status_saved:"Configurações salvas.", lbl_front_custom:"Personalização Frontal (Texto · Ícone · Foto/Logo)", lbl_badge_col:"Cor do Relevo Frontal (.3MF)", btn_custom_logo:"🖼️ Logo / Foto Personalizada (opcional)", lbl_w_xu:"Ancho (X u)", lbl_d_yu:"Fondo (Y u)", lbl_h_zu:"Alto (Z u)", opt_angled_45:"Pestaña 45° (Sin Soportes)", opt_cullenect_rail:"Carril Cullenect Snap-Fit", opt_flat_tab:"Pestaña Plana", opt_none:"Ninguno", opt_lb_cullenect:"Cullenect Snap-Fit", opt_lb_tab:"Etiqueta Estándar", opt_lb_drawer:"Placa Magnética de Cajón", opt_bp_skel:"Esqueleto Ligero", opt_bp_solid:"Sólida + Imanes 6×2 mm", opt_tc_aa_aaa:"Pilas AA + AAA Mixto", opt_tc_aa:"Solo Pilas AA (Ø 15,1 mm)", opt_tc_aaa:"Solo Pilas AAA (Ø 11,3 mm)", opt_tc_18650:"Celdas 18650 Li-Ion (Ø 19,3 mm)", opt_tc_cr2032:"Pilas Botón CR2032", opt_tc_sd_usb:"SD + MicroSD + USB-A / USB-C", ic_none:"Sin Icono", ic_screw:"Tornillo", ic_bolt:"Perno", ic_hex:"Tuerca", ic_wrench:"Llave", ic_drill:"Broca", ic_sd:"Tarjeta SD", ic_usb:"USB", ic_battery:"Pila/Batería", ic_chip:"Electrónica", ic_scissors:"Alicates/Tijeras", status_build_3mf:"Generando .3MF estanco...", status_build_stl:"Generando .STL binario...", lbl_w_xu:"Largura (X u)", lbl_d_yu:"Profundidade (Y u)", lbl_h_zu:"Altura (Z u)", opt_angled_45:"Aba 45° (Sem Suporte)", opt_cullenect_rail:"Trilho Cullenect Snap-Fit", opt_flat_tab:"Aba Plana", opt_none:"Nenhuma", opt_lb_cullenect:"Cullenect Snap-Fit", opt_lb_tab:"Etiqueta de Encaixe Padrão", opt_lb_drawer:"Placa Magnética p/ Gaveta", opt_bp_skel:"Esqueleto Leve (Econômico)", opt_bp_solid:"Sólida + Alojamentos Ímã 6×2 mm", opt_tc_aa_aaa:"Pilhas AA + AAA Misto", opt_tc_aa:"Apenas Pilhas AA (Ø 15,1 mm)", opt_tc_aaa:"Apenas Pilhas AAA (Ø 11,3 mm)", opt_tc_18650:"Células 18650 Li-Ion (Ø 19,3 mm)", opt_tc_cr2032:"Baterias Moeda CR2032", opt_tc_sd_usb:"SD + MicroSD + USB-A / USB-C", ic_none:"Sem Ícone", ic_screw:"Parafuso", ic_bolt:"Parafuso Sextavado", ic_hex:"Porca Sextavada", ic_wrench:"Chave", ic_drill:"Broca", ic_sd:"Cartão SD", ic_usb:"USB", ic_battery:"Pilha/Bateria", ic_chip:"Eletrônica", ic_scissors:"Alicate/Tesoura", status_build_3mf:"Gerando .3MF estanque...", status_build_stl:"Gerando .STL binário..."
   },
-  es: { tab_tech: "🔋 Pilas/SD", lbl_tech_type: "Tipo de Organizador", 
+  es: { exp_download:"⬇ Descarga Instantánea (Predeterminado)", exp_ask:"📂 Preguntar Dónde Guardar (Guardar Como)", exp_folder:"📁 Guardar en Carpeta Fija", ic_none:"Ninguno", ic_screw:"Tornillo / Perno", ic_bolt:"Perno Hex", ic_hex:"Tuerca Hex", ic_wrench:"Llave", ic_drill:"Broca", ic_sd:"Tarjeta SD / MicroSD", ic_usb:"USB / Memoria", ic_battery:"Batería", ic_chip:"Chip / Electrónica", ic_scissors:"Tijeras / Cortador", lbl_w_xu:"Ancho (X u)", lbl_d_yu:"Profundidad (Y u)", lbl_h_zu:"Altura (Z u)", opt_angled_45:"45° Sin Soportes", opt_cullenect_rail:"Riel Cullenect", opt_flat_tab:"Pestaña Plana", opt_none:"Ninguno", opt_lb_cullenect:"Cullenect Encaje", opt_lb_tab:"Pestaña Estándar", opt_lb_drawer:"Etiqueta de Cajón", opt_bp_skel:"Esqueleto (Rápido)", opt_bp_solid:"Sólida (Con Imanes)", opt_tc_aa_aaa:"AA + AAA Mixto", opt_tc_aa:"Solo Pilas AA (Ø 15.1 mm)", opt_tc_aaa:"Solo Pilas AAA (Ø 11.3 mm)", opt_tc_18650:"Celdas 18650 (Ø 18.8 mm)", opt_tc_cr2032:"Pilas Botón CR2032", opt_tc_sd_usb:"SD + MicroSD + USB-A", pv_3d:"◈ 3D", pv_2d:"📐 2D", pv_bottom:"🧲 Base", pv_reset:"↺", pv_hint:"Arrastra para rotar · Rueda para zoom", tab_tech: "🔋 Pilas/SD", lbl_tech_type: "Tipo de Organizador", 
     lbl_rot:"Rotación (°)", 
     tab_shadow:"📷 Shadowboard", tab_bin:"📦 Smart Bins", tab_labels:"🏷️ Etiquetas .3MF", tab_base:"🧩 Auto-Split",
     lbl_pitch:"Paso de Rejilla (42mm · 21mm · Custom)",
@@ -3093,7 +3253,7 @@ const I18N = {
     lbl_bp_style:"Estilo Baseplate", chk_pad:"Relleno de Bordes", chk_dove:"Uniones Cola de Milano",
     btn_load_3mf:"🚀 Exportar .3MF (AMS/ACE)", btn_load_stl:"STL", qr_label:"Inicio Rápido:", qr_eff_2x2:"Bin Eficiente 2×2", qr_cullenect_1x3:"Bin Etiqueta Cullenect 1×3", qr_tech_batt:"Organizador Pilas AA/AAA", qr_drawer_base:"Baseplate Cajón Cola de Milano", status_ready:"Listo · Motor 100% offline en Python + NumPy.", status_saved:"Ajustes guardados.", lbl_front_custom:"Personalización Frontal (Texto · Icono · Foto/Logo)", lbl_badge_col:"Color Relieve Frontal (.3MF)", btn_custom_logo:"🖼️ Logo / Foto Personalizada (opcional)"
   },
-  de: { tab_tech: "🔋 Batterien/SD", lbl_tech_type: "Organizer-Typ", 
+  de: { exp_download:"⬇ Sofort-Download (Standard)", exp_ask:"📂 Speicherort wählen (Speichern unter)", exp_folder:"📁 In festem Ordner speichern", pv_3d:"◈ 3D", pv_2d:"📐 2D", pv_bottom:"🧲 Boden", pv_reset:"↺", pv_hint:"Ziehen zum Drehen · Scrollen für Zoom", tab_tech: "🔋 Batterien/SD", lbl_tech_type: "Organizer-Typ", 
     lbl_rot:"Drehung (°)", 
     tab_shadow:"📷 Shadowboard", tab_bin:"📦 Smart Bins", tab_labels:"🏷️ .3MF Etiketten", tab_base:"🧩 Auto-Split",
     lbl_pitch:"Rastermaß (42mm · 21mm · Custom)",
@@ -3111,7 +3271,7 @@ const I18N = {
     lbl_bp_style:"Grundplatten-Stil", chk_pad:"Randausgleich", chk_dove:"Schwalbenschwanz-Verbinder",
     btn_load_3mf:"🚀 .3MF exportieren (AMS/ACE)", btn_load_stl:"STL", qr_label:"Schnellstart:", qr_eff_2x2:"2×2 Sparsame Box", qr_cullenect_1x3:"1×3 Cullenect-Etikettenbox", qr_tech_batt:"AA/AAA Batterie-Organizer", qr_drawer_base:"Schubladen-Grundplatte", status_ready:"Bereit · 100% Offline Python + NumPy Engine.", status_saved:"Einstellungen gespeichert.", lbl_front_custom:"Front-Personalisierung (Text · Icon · Foto/Logo)", lbl_badge_col:"Front-Relief Farbe (.3MF)", btn_custom_logo:"🖼️ Eigenes Logo / Foto (optional)", lbl_w_xu:"Breite (X u)", lbl_d_yu:"Tiefe (Y u)", lbl_h_zu:"Höhe (Z u)", opt_angled_45:"45° Lasche (Stützfrei)", opt_cullenect_rail:"Cullenect Snap-Fit Schiene", opt_flat_tab:"Flache Lasche", opt_none:"Keine", opt_lb_cullenect:"Cullenect Snap-Fit", opt_lb_tab:"Standard-Einschub", opt_lb_drawer:"Magnet-Schubladenschild", opt_bp_skel:"Leichtes Skelett", opt_bp_solid:"Massiv + 6×2 mm Magnetlöcher", opt_tc_aa_aaa:"AA + AAA Batterien Gemischt", opt_tc_aa:"Nur AA Batterien (Ø 15,1 mm)", opt_tc_aaa:"Nur AAA Batterien (Ø 11,3 mm)", opt_tc_18650:"18650 Li-Ion Zellen (Ø 19,3 mm)", opt_tc_cr2032:"CR2032 Knopfzellen", opt_tc_sd_usb:"SD + MicroSD + USB-A / USB-C", ic_none:"Kein Icon", ic_screw:"Schraube", ic_bolt:"Bolzen", ic_hex:"Mutter", ic_wrench:"Schlüssel", ic_drill:"Bohrer", ic_sd:"SD-Karte", ic_usb:"USB", ic_battery:"Batterie", ic_chip:"Elektronik", ic_scissors:"Zange/Schere", status_build_3mf:"Erstelle wasserdichtes .3MF...", status_build_stl:"Erstelle binäres .STL..."
   },
-  fr: { tab_tech: "🔋 Piles/SD", lbl_tech_type: "Type d’Organiseur", 
+  fr: { exp_download:"⬇ Téléchargement Instantané (Défaut)", exp_ask:"📂 Choisir l’emplacement (Enregistrer sous)", exp_folder:"📁 Enregistrer dans un dossier", pv_3d:"◈ 3D", pv_2d:"📐 2D", pv_bottom:"🧲 Dessous", pv_reset:"↺", pv_hint:"Glisser pour pivoter · Molette pour zoom", tab_tech: "🔋 Piles/SD", lbl_tech_type: "Type d’Organiseur", 
     lbl_rot:"Rotation (°)", 
     tab_shadow:"📷 Shadowboard", tab_bin:"📦 Smart Bins", tab_labels:"🏷️ Étiquettes .3MF", tab_base:"🧩 Auto-Split",
     lbl_pitch:"Pas de Grille (42mm · 21mm · Custom)",
@@ -3129,7 +3289,7 @@ const I18N = {
     lbl_bp_style:"Style Baseplate", chk_pad:"Marges Auto", chk_dove:"Queues d'Aronde",
     btn_load_3mf:"🚀 Exporter .3MF (AMS/ACE)", btn_load_stl:"STL", qr_label:"Démarrage Rapide :", qr_eff_2x2:"Bac Éco 2×2", qr_cullenect_1x3:"Bac Étiquette Cullenect 1×3", qr_tech_batt:"Organiseur Piles AA/AAA", qr_drawer_base:"Baseplate Tiroir Queue d’Aronde", status_ready:"Prêt · Moteur 100% hors-ligne Python + NumPy.", status_saved:"Paramètres enregistrés.", lbl_front_custom:"Personnalisation Frontale (Texte · Icône · Photo/Logo)", lbl_badge_col:"Couleur Relief Frontal (.3MF)", btn_custom_logo:"🖼️ Logo / Photo Perso (optionnel)", lbl_w_xu:"Largeur (X u)", lbl_d_yu:"Profondeur (Y u)", lbl_h_zu:"Hauteur (Z u)", opt_angled_45:"Onglet 45° (Sans Support)", opt_cullenect_rail:"Rail Cullenect Snap-Fit", opt_flat_tab:"Onglet Plat", opt_none:"Aucun", opt_lb_cullenect:"Cullenect Snap-Fit", opt_lb_tab:"Étiquette Standard", opt_lb_drawer:"Plaque Magnétique Tiroir", opt_bp_skel:"Squelette Léger", opt_bp_solid:"Pleine + Aimants 6×2 mm", opt_tc_aa_aaa:"Piles AA + AAA Mixte", opt_tc_aa:"Piles AA Uniquement (Ø 15,1 mm)", opt_tc_aaa:"Piles AAA Uniquement (Ø 11,3 mm)", opt_tc_18650:"Cellules 18650 Li-Ion (Ø 19,3 mm)", opt_tc_cr2032:"Piles Bouton CR2032", opt_tc_sd_usb:"SD + MicroSD + USB-A / USB-C", ic_none:"Sans Icône", ic_screw:"Vis", ic_bolt:"Boulon", ic_hex:"Écrou", ic_wrench:"Clé", ic_drill:"Foret", ic_sd:"Carte SD", ic_usb:"USB", ic_battery:"Pile/Batterie", ic_chip:"Électronique", ic_scissors:"Pinces/Ciseaux", status_build_3mf:"Génération .3MF étanche...", status_build_stl:"Génération .STL binaire..."
   },
-  zh: { tab_tech: "🔋 电池/SD卡", lbl_tech_type: "收纳类型", 
+  zh: { exp_download:"⬇ 立即下载（默认）", exp_ask:"📂 询问保存位置（另存为）", exp_folder:"📁 保存到指定文件夹", pv_3d:"◈ 3D", pv_2d:"📐 2D", pv_bottom:"🧲 底部", pv_reset:"↺", pv_hint:"拖动旋转 · 滚轮缩放", tab_tech: "🔋 电池/SD卡", lbl_tech_type: "收纳类型", 
     lbl_rot:"旋转角度 (°)", 
     tab_shadow:"📷 照片阴影盒", tab_bin:"📦 智能收纳盒", tab_labels:"🏷️ 多色标签", tab_base:"🧩 自动分块底板",
     lbl_pitch:"网格间距 (42mm 标准 · 21mm 半格 · 自定义)",
@@ -3147,7 +3307,7 @@ const I18N = {
     lbl_bp_style:"底板样式", chk_pad:"自动边缘填充", chk_dove:"燕尾榫拼接",
     btn_load_3mf:"🚀 导出 .3MF (AMS/ACE)", btn_load_stl:"STL", qr_label:"快速模板:", qr_eff_2x2:"2×2 省料收纳盒", qr_cullenect_1x3:"1×3 Cullenect 标签盒", qr_tech_batt:"AA/AAA 电池收纳盒", qr_drawer_base:"抽屉燕尾底板", status_ready:"就绪 · 100% 离线 Python + NumPy 引擎。", status_saved:"设置已保存。", lbl_front_custom:"正面个性化定制 (文字 · 图标 · 照片/Logo)", lbl_badge_col:"正面浮雕颜色 (.3MF)", btn_custom_logo:"🖼️ 自定义 Logo / 照片 (可选)", lbl_w_xu:"宽度 (X u)", lbl_d_yu:"深度 (Y u)", lbl_h_zu:"高度 (Z u)", opt_angled_45:"45° 斜面标签槽 (免支撑)", opt_cullenect_rail:"Cullenect 卡扣导轨", opt_flat_tab:"平直标签槽", opt_none:"无", opt_lb_cullenect:"Cullenect 卡扣标签", opt_lb_tab:"标准插片标签", opt_lb_drawer:"磁吸抽屉铭牌", opt_bp_skel:"轻量镂空底板", opt_bp_solid:"实心 + 6×2 mm 磁铁孔", opt_tc_aa_aaa:"5号 AA + 7号 AAA 混合电池盒", opt_tc_aa:"仅 5号 AA 电池 (Ø 15.1 mm)", opt_tc_aaa:"仅 7号 AAA 电池 (Ø 11.3 mm)", opt_tc_18650:"18650 锂电池 (Ø 19.3 mm)", opt_tc_cr2032:"CR2032 纽扣电池槽", opt_tc_sd_usb:"SD + MicroSD + USB-A / USB-C", ic_none:"无图标", ic_screw:"螺丝", ic_bolt:"螺栓", ic_hex:"六角螺母", ic_wrench:"扳手", ic_drill:"钻头", ic_sd:"SD 卡", ic_usb:"USB", ic_battery:"电池", ic_chip:"电子元件", ic_scissors:"剪钳", status_build_3mf:"正在生成无破面 .3MF...", status_build_stl:"正在生成二进制 .STL..."
   },
-  ja: { tab_tech: "🔋 電池/SDカード", lbl_tech_type: "オーガナイザー種別", 
+  ja: { exp_download:"⬇ 即時ダウンロード（既定）", exp_ask:"📂 保存先を選択（名前を付けて保存）", exp_folder:"📁 指定フォルダに保存", pv_3d:"◈ 3D", pv_2d:"📐 2D", pv_bottom:"🧲 底面", pv_reset:"↺", pv_hint:"ドラッグで回転 · スクロールで拡大", tab_tech: "🔋 電池/SDカード", lbl_tech_type: "オーガナイザー種別", 
     lbl_rot:"回転 (°)", 
     tab_shadow:"📷 シャドウボード", tab_bin:"📦 スマートビン", tab_labels:"🏷️ 多色ラベル", tab_base:"🧩 自動分割ベース",
     lbl_pitch:"グリッド間隔 (42mm · 21mm · カスタム)",
@@ -3436,12 +3596,517 @@ function syncPreviewCanvas(cv) {
   return { ctx, W: cssW, H: cssH };
 }
 
+
+let previewMode = "3d"; // "3d" | "2d"
+let pvCam = { yaw: -0.52, pitch: 0.56, zoom: 1.0 }; // pitch > 0 looks from TOP, pitch < 0 looks from BOTTOM
+let pvDrag = null;
+
+function _parseColorRGB(col) {
+  if (!col) return [59, 130, 246];
+  if (col.startsWith("rgb")) {
+    const m = col.match(/\d+/g);
+    if (m && m.length >= 3) return [+m[0], +m[1], +m[2]];
+  }
+  let c = col.replace("#", "").trim();
+  if (c.length === 3) c = c[0]+c[0]+c[1]+c[1]+c[2]+c[2];
+  const n = parseInt(c, 16);
+  if (isNaN(n)) return [59, 130, 246];
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+function _shadeHex(col, factor) {
+  const [r0, g0, b0] = _parseColorRGB(col);
+  const r = Math.max(0, Math.min(255, Math.round(r0 * factor)));
+  const g = Math.max(0, Math.min(255, Math.round(g0 * factor)));
+  const b = Math.max(0, Math.min(255, Math.round(b0 * factor)));
+  return "rgb(" + r + "," + g + "," + b + ")";
+}
+
+function render3DPreview(ctx, W, H, dark) {
+  const faces = [];
+  const cy = Math.cos(pvCam.yaw), sy = Math.sin(pvCam.yaw);
+  const cp = Math.cos(pvCam.pitch), sp = Math.sin(pvCam.pitch);
+  // Camera direction in world space (camera sits in direction of viewVec from center):
+  // After yaw rotation around Z: x1 = dx*cy - dy*sy, y1 = dx*sy + dy*cy
+  // After pitch rotation around X (pitch > 0 tilts camera UP toward +Z to view TOP):
+  //   screenY (up) = dz*cp + y1*sp
+  //   camDepth (toward camera) = dz*sp - y1*cp   (larger camDepth = CLOSER to camera!)
+  const camDir = {
+    x: -sy * cp,
+    y: -cy * cp,
+    z: sp
+  };
+  const L = { x: 0.42, y: -0.52, z: 0.74 }; // Key light
+
+  function xform(x, y, z, cx, cy0, cz) {
+    const dx = x - cx, dy = y - cy0, dz = z - cz;
+    const x1 = dx * cy - dy * sy;
+    const y1 = dx * sy + dy * cy;
+    const scrY = dz * cp + y1 * sp;
+    const depth = dz * sp - y1 * cp; // larger = closer to viewer
+    return [x1, scrY, depth];
+  }
+
+  function addQuad(pts, nx, ny, nz, color, strokeCol, doubleSided, depthBias) {
+    // True back-face culling: skip faces pointing away from camera
+    const ndotv = nx * camDir.x + ny * camDir.y + nz * camDir.z;
+    if (!doubleSided && ndotv <= 0.001) return;
+    const ndotl = Math.abs(nx * L.x + ny * L.y + nz * L.z);
+    const shade = 0.52 + 0.48 * Math.max(0, (nx * L.x + ny * L.y + nz * L.z) * 0.75 + ndotl * 0.25);
+    faces.push({
+      pts,
+      color: _shadeHex(color, shade),
+      stroke: strokeCol || "rgba(0,0,0,0.24)",
+      bias: depthBias || 0
+    });
+  }
+
+  function addBox(x0, y0, z0, x1, y1, z1, color, strokeCol) {
+    addQuad([[x0,y0,z0],[x1,y0,z0],[x1,y1,z0],[x0,y1,z0]], 0, 0, -1, color, strokeCol);
+    addQuad([[x0,y0,z1],[x0,y1,z1],[x1,y1,z1],[x1,y0,z1]], 0, 0, 1, color, strokeCol);
+    addQuad([[x0,y0,z0],[x0,y0,z1],[x1,y0,z1],[x1,y0,z0]], 0, -1, 0, color, strokeCol);
+    addQuad([[x0,y1,z0],[x1,y1,z0],[x1,y1,z1],[x0,y1,z1]], 0, 1, 0, color, strokeCol);
+    addQuad([[x0,y0,z0],[x0,y1,z0],[x0,y1,z1],[x0,y0,z1]], -1, 0, 0, color, strokeCol);
+    addQuad([[x1,y0,z0],[x1,y0,z1],[x1,y1,z1],[x1,y1,z0]], 1, 0, 0, color, strokeCol);
+  }
+
+  function addDiskZ(cx, cy0, z, r, nz, color, segs, bias) {
+    if (nz * camDir.z <= 0.001) return;
+    const n = segs || 12;
+    const pts = [];
+    for (let i = 0; i < n; i++) {
+      const a = (i / n) * Math.PI * 2;
+      pts.push([cx + Math.cos(a) * r, cy0 + Math.sin(a) * r, z]);
+    }
+    faces.push({ pts, color, stroke: "rgba(0,0,0,0.35)", bias: bias || 0.25 });
+  }
+
+  function addFeet(ux, uy, pitch, col, eff, mag) {
+    const footH = 4.75, inset = 2.6;
+    for (let gx = 0; gx < ux; gx++) {
+      for (let gy = 0; gy < uy; gy++) {
+        const fx0 = gx * pitch + inset, fy0 = gy * pitch + inset;
+        const fx1 = (gx + 1) * pitch - inset, fy1 = (gy + 1) * pitch - inset;
+        addBox(fx0, fy0, 0, fx1, fy1, footH, col);
+        if (mag && (fx1 - fx0) >= 15) {
+          const off = Math.min(4.8, (fx1 - fx0) * 0.24);
+          const pts = [[fx0+off,fy0+off],[fx1-off,fy0+off],[fx1-off,fy1-off],[fx0+off,fy1-off]];
+          for (const [mx, my] of pts) {
+            addDiskZ(mx, my, -0.05, 3.12, -1, "#0f172a", 12, 0.35);
+            addDiskZ(mx, my, -0.08, 1.95, -1, "#475569", 10, 0.45);
+          }
+        }
+        if (eff && !mag && (fx1 - fx0) > 10) {
+          const m = 2.8;
+          addQuad([[fx0+m,fy0+m,-0.06],[fx1-m,fy0+m,-0.06],[fx1-m,fy1-m,-0.06],[fx0+m,fy1-m,-0.06]], 0, 0, -1, _shadeHex(col, 0.62), "rgba(0,0,0,0.35)", false, 0.3);
+        }
+      }
+    }
+  }
+
+  let bxW = 84, bxD = 42, bxH = 28, frontText = "", frontCol = "#facc15", frontIcon = "none", frontMask = null;
+  const labelOverlays = [];
+  const topOverlays = [];
+  const pitch = currentPitch;
+
+  if (activeTab === "bin") {
+    const ux = Number(document.getElementById("bin_ux").value || 2);
+    const uy = Number(document.getElementById("bin_uy").value || 1);
+    const uz = Number(document.getElementById("bin_uz").value || 4);
+    const dx = Number(document.getElementById("bin_dx").value || 1);
+    const dy = Number(document.getElementById("bin_dy").value || 1);
+    const wall = Math.max(1.2, Number(document.getElementById("bin_wall").value || 1.6));
+    const col = document.getElementById("bin_col").value;
+    const lipCol = document.getElementById("bin_lip_col").value;
+    const eff = document.getElementById("bin_eff").checked;
+    const mag = document.getElementById("bin_mag").checked;
+    const lip = document.getElementById("bin_lip").checked;
+    const multiLip = document.getElementById("bin_multi_lip").checked;
+    const hsw = document.getElementById("bin_hsw").checked;
+    const lm = document.getElementById("bin_lmode").value;
+    frontText = (document.getElementById("bin_badge_txt")?.value || "").trim();
+    frontCol = document.getElementById("bin_badge_col")?.value || lipCol;
+    frontIcon = document.getElementById("bin_badge_icon")?.value || "none";
+    frontMask = customMasks.bin || null;
+
+    bxW = ux * pitch; bxD = uy * pitch; bxH = Math.max(14, uz * 7);
+    const footH = 4.75;
+    const floorZ = eff ? (mag ? 3.2 : 1.6) : (footH + 2.2);
+    addFeet(ux, uy, pitch, col, eff, mag);
+    const z0 = footH + (eff ? 1.0 : 2.2);
+    addBox(0.25, 0.25, footH, bxW - 0.25, bxD - 0.25, z0, col);
+    if (eff) {
+      for (let gx = 0; gx < ux; gx++) for (let gy = 0; gy < uy; gy++) {
+        const px0 = gx * pitch + 4.2, py0 = gy * pitch + 4.2;
+        const px1 = (gx + 1) * pitch - 4.2, py1 = (gy + 1) * pitch - 4.2;
+        if (px1 > px0 + 4 && py1 > py0 + 4) {
+          addQuad([[px0,py0,z0+0.08],[px0,py1,z0+0.08],[px1,py1,z0+0.08],[px1,py0,z0+0.08]], 0, 0, 1, _shadeHex(col, 0.72), "rgba(0,0,0,0.35)", false, 0.25);
+        }
+      }
+    }
+    addBox(0.25, 0.25, z0, bxW - 0.25, 0.25 + wall, bxH, col); // front
+    addBox(0.25, bxD - 0.25 - wall, z0, bxW - 0.25, bxD - 0.25, bxH, col); // back
+    addBox(0.25, 0.25 + wall, z0, 0.25 + wall, bxD - 0.25 - wall, bxH, col); // left
+    addBox(bxW - 0.25 - wall, 0.25 + wall, z0, bxW - 0.25, bxD - 0.25 - wall, bxH, col); // right
+    for (let i = 1; i < dx; i++) {
+      const x = wall + (bxW - 2 * wall) * (i / dx);
+      addBox(x - 0.7, wall, z0, x + 0.7, bxD - wall, bxH - 0.6, col);
+    }
+    for (let j = 1; j < dy; j++) {
+      const y = wall + (bxD - 2 * wall) * (j / dy);
+      addBox(wall, y - 0.7, z0, bxW - wall, y + 0.7, bxH - 0.6, col);
+    }
+    if (lm !== "none") {
+      addBox(wall, wall, bxH - 2.2, bxW - wall, Math.min(bxD - wall, wall + 11), bxH, multiLip ? lipCol : _shadeHex(col, 1.15));
+    }
+    if (lip) {
+      const lc = multiLip ? lipCol : col;
+      const lw = Math.max(wall, 1.9), lh = 3.8;
+      addBox(0.25, 0.25, bxH, bxW - 0.25, 0.25 + lw, bxH + lh, lc);
+      addBox(0.25, bxD - 0.25 - lw, bxH, bxW - 0.25, bxD - 0.25, bxH + lh, lc);
+      addBox(0.25, 0.25 + lw, bxH, 0.25 + lw, bxD - 0.25 - lw, bxH + lh, lc);
+      addBox(bxW - 0.25 - lw, 0.25 + lw, bxH, bxW - 0.25, bxD - 0.25 - lw, bxH + lh, lc);
+      bxH += lh;
+    }
+    if (hsw) {
+      addBox(bxW * 0.36, bxD - 0.25, footH + 4, bxW * 0.64, bxD + 5.5, Math.min(bxH - 2, footH + 18), "#f59e0b");
+    }
+    document.getElementById("previewTitle").textContent = "Smart Bin 3D · " + (eff ? ("Efficient Floor " + floorZ.toFixed(1) + "mm") : "Solid") + (mag ? " · 6×2mm Magnets" : "");
+    document.getElementById("previewDim").textContent = (bxW - 0.5).toFixed(1) + "×" + (bxD - 0.5).toFixed(1) + "×" + Math.round(bxH) + " mm";
+  } else if (activeTab === "tech") {
+    const ux = Number(document.getElementById("tc_ux").value || 2);
+    const uy = Number(document.getElementById("tc_uy").value || 1);
+    const uz = Number(document.getElementById("tc_uz").value || 4);
+    const col = document.getElementById("tc_col_bin")?.value || "#1E293B";
+    const eff = document.getElementById("tc_eff").checked;
+    const mag = document.getElementById("tc_mag").checked;
+    frontText = (document.getElementById("tc_badge_txt")?.value || "").trim();
+    frontCol = document.getElementById("tc_badge_col")?.value || "#FACC15";
+    frontIcon = document.getElementById("tc_badge_icon")?.value || "none";
+    frontMask = customMasks.tc || null;
+    bxW = ux * pitch; bxD = uy * pitch; bxH = Math.max(14, uz * 7);
+    addFeet(ux, uy, pitch, col, eff, mag);
+    addBox(0.25, 0.25, 4.75, bxW - 0.25, bxD - 0.25, bxH, col);
+    const cols = Math.max(2, Math.floor((bxW - 8) / 16));
+    const rows = Math.max(1, Math.floor((bxD - 8) / 16));
+    for (let c = 0; c < cols; c++) for (let r = 0; r < rows; r++) {
+      const hx = 4 + (bxW - 8) * ((c + 0.5) / cols);
+      const hy = 4 + (bxD - 8) * ((r + 0.5) / rows);
+      addDiskZ(hx, hy, bxH + 0.08, Math.min(6.6, (bxD - 10) / (rows * 2.3)), 1, "#0f172a", 12, 0.35);
+    }
+    document.getElementById("previewTitle").textContent = "Batteries/SD 3D" + (mag ? " · 6×2mm Magnets" : "");
+    document.getElementById("previewDim").textContent = ux + "×" + uy + "×" + uz + "u";
+  } else if (activeTab === "shadow") {
+    const uz = Number(document.getElementById("sh_uz").value || 4);
+    const col = document.getElementById("sh_col_bin").value;
+    const flrCol = document.getElementById("sh_col_floor").value;
+    const multi = document.getElementById("sh_multi").checked;
+    const eff = document.getElementById("sh_eff").checked;
+    const mag = document.getElementById("sh_mag").checked;
+    frontText = (document.getElementById("sh_badge_txt")?.value || "").trim();
+    frontCol = flrCol;
+    frontIcon = document.getElementById("sh_badge_icon")?.value || "none";
+    frontMask = customMasks.sh || null;
+    const demoPoly = [[0.08,0.36],[0.30,0.38],[0.38,0.26],[0.92,0.24],[0.95,0.42],[0.60,0.48],[0.60,0.56],[0.95,0.62],[0.92,0.80],[0.38,0.76],[0.30,0.64],[0.08,0.66]];
+    const items = shadowTools.length ? shadowTools : [{
+      name: "Demo Tool", contour: demoPoly,
+      length_mm: Number(document.getElementById("sh_len").value || 135),
+      rot_deg: Number(document.getElementById("sh_rot").value || 0),
+      x_pct: Number(document.getElementById("sh_x").value || 50),
+      y_pct: Number(document.getElementById("sh_y").value || 50),
+    }];
+    const prepped = items.map(it => {
+      const poly = (it.contour && it.contour.length >= 4) ? it.contour : demoPoly;
+      let minX = 1, maxX = 0, minY = 1, maxY = 0;
+      for (const p of poly) { minX = Math.min(minX, p[0]); maxX = Math.max(maxX, p[0]); minY = Math.min(minY, p[1]); maxY = Math.max(maxY, p[1]); }
+      const cx0 = (minX + maxX) * 0.5, cy0 = (minY + maxY) * 0.5;
+      const rad = (Number(it.rot_deg || 0) * Math.PI) / 180;
+      const ca = Math.cos(rad), sa = Math.sin(rad);
+      const rpts = poly.map(p => [(p[0] - cx0) * ca - (p[1] - cy0) * sa, (p[0] - cx0) * sa + (p[1] - cy0) * ca]);
+      let rMinX = 1e9, rMaxX = -1e9, rMinY = 1e9, rMaxY = -1e9;
+      for (const p of rpts) { rMinX = Math.min(rMinX, p[0]); rMaxX = Math.max(rMaxX, p[0]); rMinY = Math.min(rMinY, p[1]); rMaxY = Math.max(rMaxY, p[1]); }
+      const bw = Math.max(0.01, rMaxX - rMinX), bh = Math.max(0.01, rMaxY - rMinY);
+      const sc = Number(it.length_mm || 135) / Math.max(bw, bh);
+      return { it, rpts, rMinX, rMaxX, rMinY, rMaxY, bw, bh, tw: bw * sc, th: bh * sc, sc };
+    });
+    let maxW = 0, maxH = 0, sumW = 0, sumH = 0;
+    for (const p of prepped) { maxW = Math.max(maxW, p.tw); maxH = Math.max(maxH, p.th); sumW += p.tw; sumH += p.th; }
+    let reqW = maxW, reqH = maxH;
+    if (prepped.length >= 2) {
+      const gap = 12 * (prepped.length - 1);
+      if (sumW + gap <= sumH + gap) { reqW = sumW + gap; reqH = maxH; } else { reqW = maxW; reqH = sumH + gap; }
+    }
+    const ux = Math.max(1, Math.min(10, Math.ceil((reqW + 15.5) / pitch)));
+    const uy = Math.max(1, Math.min(10, Math.ceil((reqH + 15.5) / pitch)));
+    bxW = ux * pitch; bxD = uy * pitch; bxH = Math.max(18, uz * 7);
+    addFeet(ux, uy, pitch, col, eff, mag);
+    addBox(0.25, 0.25, 4.75, bxW - 0.25, bxD - 0.25, bxH, col);
+    // Project real tool contour(s) onto top face
+    if (camDir.z > 0.001) {
+      const pad = 4.0, inW = bxW - 2 * pad, inD = bxD - 2 * pad;
+      for (const p of prepped) {
+        const fit = Math.min(1.0, inW / Math.max(1, p.tw), inD / Math.max(1, p.th));
+        const effSc = p.sc * fit;
+        const dw = p.bw * effSc, dh = p.bh * effSc;
+        const rawCx = pad + inW * (Math.max(5, Math.min(95, Number(p.it.x_pct || 50))) / 100);
+        const rawCy = pad + inD * (1.0 - Math.max(5, Math.min(95, Number(p.it.y_pct || 50))) / 100);
+        const tcx = Math.max(pad + dw * 0.5, Math.min(bxW - pad - dw * 0.5, rawCx));
+        const tcy = Math.max(pad + dh * 0.5, Math.min(bxD - pad - dh * 0.5, rawCy));
+        const rcx = (p.rMinX + p.rMaxX) * 0.5, rcy = (p.rMinY + p.rMaxY) * 0.5;
+        const pts3 = p.rpts.map(pt => [tcx + (pt[0] - rcx) * effSc, tcy - (pt[1] - rcy) * effSc, bxH + 0.14]);
+        topOverlays.push({ pts: pts3, color: multi ? flrCol : "#0f172a", stroke: "#ffffff" });
+      }
+    }
+    document.getElementById("previewTitle").textContent = "Shadowboard 3D" + (mag ? " · 6×2mm Magnets" : "");
+    document.getElementById("previewDim").textContent = ux + "×" + uy + "×" + uz + "u";
+  } else if (activeTab === "labels") {
+    const raw = document.getElementById("lb_texts").value || "M3";
+    const items = raw.split(",").map(s => s.trim()).filter(Boolean).slice(0, 9);
+    const bCol = document.getElementById("lb_col_base").value;
+    const tCol = document.getElementById("lb_col_txt").value;
+    const cols = Math.min(3, Math.max(1, items.length));
+    const rows = Math.ceil(items.length / cols);
+    const lw = 38, ld = 12, gap = 5;
+    bxW = cols * lw + (cols - 1) * gap;
+    bxD = rows * ld + (rows - 1) * gap;
+    bxH = 3.2;
+    items.forEach((txt, i) => {
+      const r = Math.floor(i / cols), c = i % cols;
+      const x0 = c * (lw + gap), y0 = (rows - 1 - r) * (ld + gap);
+      addBox(x0, y0, 0, x0 + lw, y0 + ld, 2.2, bCol);
+      labelOverlays.push({ x: x0 + lw * 0.5, y: y0 + ld * 0.5, z: 2.5, text: txt.slice(0, 9), color: tCol });
+    });
+    document.getElementById("previewTitle").textContent = "2-Color .3MF Labels 3D";
+    document.getElementById("previewDim").textContent = items.length + " label(s)";
+  } else {
+    const dw = Number(document.getElementById("bp_dw").value || 340);
+    const dd = Number(document.getElementById("bp_dd").value || 290);
+    const bw = Number(document.getElementById("bp_bw").value || 256);
+    const bd = Number(document.getElementById("bp_bd").value || 256);
+    const gx = Math.max(1, Math.floor(dw / pitch)), gy = Math.max(1, Math.floor(dd / pitch));
+    const tx = Math.max(1, Math.ceil(gx / Math.max(1, Math.floor((bw - 10) / pitch))));
+    const ty = Math.max(1, Math.ceil(gy / Math.max(1, Math.floor((bd - 10) / pitch))));
+    const palette = ["#3b82f6", "#10b981", "#f59e0b", "#8b5cf6", "#ec4899", "#06b6d4"];
+    bxW = dw; bxD = dd; bxH = 5.2;
+    for (let r = 0; r < ty; r++) for (let c = 0; c < tx; c++) {
+      const x0 = (c * dw) / tx + 2.5, y0 = (r * dd) / ty + 2.5;
+      const x1 = ((c + 1) * dw) / tx - 2.5, y1 = ((r + 1) * dd) / ty - 2.5;
+      const tileCol = palette[(r * tx + c) % palette.length];
+      addBox(x0, y0, 0, x1, y1, 4.8, tileCol);
+      // Draw Gridfinity skeleton grid cutouts on top of each tile
+      if (camDir.z > 0.001) {
+        const subX = Math.max(1, Math.round((x1 - x0) / pitch));
+        const subY = Math.max(1, Math.round((y1 - y0) / pitch));
+        const cw = (x1 - x0) / subX, cd = (y1 - y0) / subY;
+        const m = Math.min(4.2, cw * 0.16, cd * 0.16);
+        for (let sx = 0; sx < subX; sx++) for (let sy = 0; sy < subY; sy++) {
+          const hx0 = x0 + sx * cw + m, hy0 = y0 + sy * cd + m;
+          const hx1 = x0 + (sx + 1) * cw - m, hy1 = y0 + (sy + 1) * cd - m;
+          faces.push({ pts: [[hx0,hy0,4.9],[hx0,hy1,4.9],[hx1,hy1,4.9],[hx1,hy0,4.9]], color: dark ? "#0f172a" : "#e2e8f0", stroke: "rgba(0,0,0,0.2)", bias: 0.3 });
+        }
+      }
+    }
+    document.getElementById("previewTitle").textContent = "Baseplate 3D · " + (tx * ty) + " tiles";
+    document.getElementById("previewDim").textContent = gx + "×" + gy + "u (" + tx + "×" + ty + ")";
+  }
+
+  // Transform, auto-fit bounding box to canvas, sort back-to-front (smaller depth first), and draw
+  const cx = bxW * 0.5, cy0 = bxD * 0.5, cz = bxH * 0.5;
+  let minU = 1e9, maxU = -1e9, minV = 1e9, maxV = -1e9;
+  const xformed = faces.map(f => {
+    let dSum = 0;
+    const tpts = f.pts.map(p => {
+      const t = xform(p[0], p[1], p[2], cx, cy0, cz);
+      dSum += t[2];
+      if (t[0] < minU) minU = t[0];
+      if (t[0] > maxU) maxU = t[0];
+      if (t[1] < minV) minV = t[1];
+      if (t[1] > maxV) maxV = t[1];
+      return t;
+    });
+    return { tpts, depth: (dSum / f.pts.length) + (f.bias || 0), color: f.color, stroke: f.stroke };
+  });
+
+  const spanU = Math.max(10, maxU - minU);
+  const spanV = Math.max(10, maxV - minV);
+  const scale = Math.min((W * 0.78) / spanU, (H * 0.76) / spanV) * pvCam.zoom;
+  const midU = (minU + maxU) * 0.5, midV = (minV + maxV) * 0.5;
+  const ox = W * 0.5, oy = H * 0.52;
+
+  xformed.sort((a, b) => a.depth - b.depth);
+
+  ctx.lineJoin = "round";
+  for (const f of xformed) {
+    ctx.beginPath();
+    f.tpts.forEach((p, i) => {
+      const sx = ox + (p[0] - midU) * scale;
+      const sy = oy - (p[1] - midV) * scale;
+      if (i === 0) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
+    });
+    ctx.closePath();
+    ctx.fillStyle = f.color;
+    ctx.fill();
+    ctx.strokeStyle = f.stroke;
+    ctx.lineWidth = 0.85;
+    ctx.stroke();
+  }
+
+  // Label text overlays on top of 3D labels
+  if (labelOverlays.length && camDir.z > 0.12) {
+    ctx.save();
+    ctx.font = "bold " + Math.max(9, Math.min(13, Math.round(scale * 4.2))) + "px sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    for (const lo of labelOverlays) {
+      const t = xform(lo.x, lo.y, lo.z, cx, cy0, cz);
+      ctx.fillStyle = lo.color;
+      ctx.fillText(lo.text, ox + (t[0] - midU) * scale, oy - (t[1] - midV) * scale);
+    }
+    ctx.restore();
+  }
+
+  // Top-face overlays (Shadowboard tool contours) always drawn cleanly above top face
+  if (topOverlays.length && camDir.z > 0.02) {
+    for (const ov of topOverlays) {
+      ctx.beginPath();
+      ov.pts.forEach((p, i) => {
+        const t = xform(p[0], p[1], p[2], cx, cy0, cz);
+        const sx = ox + (t[0] - midU) * scale;
+        const sy = oy - (t[1] - midV) * scale;
+        if (i === 0) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
+      });
+      ctx.closePath();
+      ctx.fillStyle = ov.color;
+      ctx.fill();
+      ctx.strokeStyle = ov.stroke;
+      ctx.lineWidth = 1.1;
+      ctx.stroke();
+    }
+  }
+
+  // Front-wall personalization (Photo silhouette + Text + Workshop Icon) on -Y face
+  const hasPhoto = !!(frontMask && frontMask.rows && frontMask.rows.length);
+  const hasIcon = !!(frontIcon && frontIcon !== "none");
+  if ((frontText || hasPhoto || hasIcon) && (-camDir.y) > 0.15) {
+    const zMid = 4.75 + (bxH - 4.75) * 0.48;
+    const wallH = Math.max(6, bxH - 6.5);
+    const visSz = Math.min(wallH * 0.72, bxW * 0.18, 16);
+    const marginX = Math.max(4, bxW * 0.06);
+    const badgeCol = frontCol || "#facc15";
+    const iconGlyphMap = {
+      screw:"S", bolt:"B", hex:"⬡", wrench:"🔧", drill:"⟁", sd:"SD", usb:"USB",
+      battery:"🔋", chip:"⊞", scissors:"✂"
+    };
+
+    function projFront(wx, wz) {
+      const t = xform(wx, 0.1, wz, cx, cy0, cz);
+      return [ox + (t[0] - midU) * scale, oy - (t[1] - midV) * scale];
+    }
+
+    function drawMaskAt(mask, centerX, centerZ, sz) {
+      const rows = mask.rows;
+      const rh = rows.length, rw = mask.w || (rows[0] ? rows[0].length : 0);
+      if (!rh || !rw) return;
+      const step = Math.max(1, Math.floor(Math.max(rh, rw) / 22));
+      const cellW = sz / rw, cellH = sz / rh;
+      const xStart = centerX - sz * 0.5, zTop = centerZ + sz * 0.5;
+      ctx.fillStyle = badgeCol;
+      for (let r = 0; r < rh; r += step) {
+        const row = rows[r];
+        for (let c = 0; c < rw; c += step) {
+          if (row[c] === "1") {
+            const p0 = projFront(xStart + c * cellW, zTop - r * cellH);
+            const p1 = projFront(xStart + (c + step) * cellW, zTop - (r + step) * cellH);
+            ctx.fillRect(Math.min(p0[0], p1[0]), Math.min(p0[1], p1[1]), Math.max(1.2, Math.abs(p1[0] - p0[0]) + 0.5), Math.max(1.2, Math.abs(p1[1] - p0[1]) + 0.5));
+          }
+        }
+      }
+    }
+
+    function drawIconAt(icName, centerX, centerZ, sz) {
+      const [sx, sy] = projFront(centerX, centerZ);
+      ctx.save();
+      ctx.fillStyle = badgeCol;
+      ctx.strokeStyle = badgeCol;
+      ctx.lineWidth = Math.max(1.5, scale * 0.7);
+      const r = Math.max(4, sz * scale * 0.36);
+      if (icName === "scissors") {
+        ctx.beginPath(); ctx.moveTo(sx - r, sy - r); ctx.lineTo(sx + r, sy + r); ctx.moveTo(sx + r, sy - r); ctx.lineTo(sx - r, sy + r); ctx.stroke();
+      } else if (icName === "chip") {
+        ctx.strokeRect(sx - r * 0.75, sy - r * 0.75, r * 1.5, r * 1.5);
+      } else if (icName === "hex") {
+        ctx.beginPath();
+        for (let i = 0; i < 6; i++) { const a = (i / 6) * Math.PI * 2; const px = sx + Math.cos(a)*r, py = sy + Math.sin(a)*r; if (i===0) ctx.moveTo(px,py); else ctx.lineTo(px,py); }
+        ctx.closePath(); ctx.stroke();
+      } else {
+        ctx.font = "bold " + Math.max(9, Math.min(16, Math.round(r * 1.7))) + "px sans-serif";
+        ctx.textAlign = "center"; ctx.textBaseline = "middle";
+        ctx.fillText(iconGlyphMap[icName] || "★", sx, sy);
+      }
+      ctx.restore();
+    }
+
+    let textX = bxW * 0.5;
+    if (hasPhoto && hasIcon && frontText) {
+      drawMaskAt(frontMask, marginX + visSz * 0.5, zMid, visSz);
+      drawIconAt(frontIcon, bxW - marginX - visSz * 0.5, zMid, visSz);
+      textX = bxW * 0.5;
+    } else if (hasPhoto && hasIcon) {
+      drawMaskAt(frontMask, bxW * 0.5 - visSz * 0.7, zMid, visSz);
+      drawIconAt(frontIcon, bxW * 0.5 + visSz * 0.7, zMid, visSz);
+    } else if (hasPhoto && frontText) {
+      drawMaskAt(frontMask, marginX + visSz * 0.5, zMid, visSz);
+      textX = marginX + visSz + (bxW - 2 * marginX - visSz) * 0.52;
+    } else if (hasIcon && frontText) {
+      drawIconAt(frontIcon, marginX + visSz * 0.5, zMid, visSz);
+      textX = marginX + visSz + (bxW - 2 * marginX - visSz) * 0.52;
+    } else if (hasPhoto) {
+      drawMaskAt(frontMask, bxW * 0.5, zMid, visSz * 1.15);
+    } else if (hasIcon) {
+      drawIconAt(frontIcon, bxW * 0.5, zMid, visSz * 1.15);
+    }
+
+    if (frontText) {
+      const [tx, ty] = projFront(textX, zMid);
+      ctx.save();
+      ctx.fillStyle = badgeCol;
+      ctx.font = "bold " + Math.max(10, Math.min(16, Math.round(scale * 5.2))) + "px sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(frontText.slice(0, 14), tx, ty);
+      ctx.restore();
+    }
+  }
+
+  const _lang = resolveLang(document.getElementById("langSelect")?.value || "auto");
+  const _hint = (I18N[_lang] || I18N.en).pv_hint || "Drag to orbit · Scroll to zoom";
+  ctx.fillStyle = dark ? "rgba(148,163,184,0.75)" : "rgba(71,85,105,0.75)";
+  ctx.font = "10px sans-serif";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "bottom";
+  ctx.fillText(_hint, 8, H - 5);
+}
+
+function setPreviewMode(mode) {
+  previewMode = mode;
+  const cv = document.getElementById("previewCanvas");
+  if (cv) cv.classList.toggle("mode-3d", mode === "3d");
+  document.getElementById("pvBtn3d")?.classList.toggle("active", mode === "3d" && pvCam.pitch >= -0.35);
+  document.getElementById("pvBtn2d")?.classList.toggle("active", mode === "2d");
+  document.getElementById("pvBtnBot")?.classList.toggle("active", mode === "3d" && pvCam.pitch < -0.35);
+  drawPreview();
+}
+
 function drawPreview() {
   const cv = document.getElementById("previewCanvas");
   const { ctx, W, H } = syncPreviewCanvas(cv);
   ctx.clearRect(0, 0, W, H);
   const dark = document.body.classList.contains("dark");
   const fg = dark ? "#e2e8f0" : "#1e293b";
+  if (previewMode === "3d") {
+    render3DPreview(ctx, W, H, dark);
+    return;
+  }
 
   if (activeTab === "shadow") {
     const uz = Number(document.getElementById("sh_uz").value || 4);
@@ -3819,7 +4484,16 @@ function rasterizeBadgeImage(file, key) {
 });
 
 function collectPayload(fmt) {
-  const base = { action: "generate", studio: activeTab, format: fmt, pitch_mm: currentPitch };
+  const _expSel = document.getElementById("exportModeSel");
+  const _expDir = document.getElementById("exportDirInput");
+  const base = {
+    action: "generate",
+    studio: activeTab,
+    format: fmt,
+    pitch_mm: currentPitch,
+    export_mode: _expSel ? _expSel.value : "download",
+    custom_export_dir: _expDir ? _expDir.value.trim() : "",
+  };
   if (activeTab === "shadow") {
     return Object.assign(base, {
       contour_norm: (shadowTools[0] && shadowTools[0].contour) || [],
@@ -3945,6 +4619,45 @@ document.querySelectorAll(".tab-btn").forEach(btn => {
     drawPreview();
   };
 });
+document.getElementById("pvBtn3d").onclick = () => {
+  if (pvCam.pitch < -0.35) { pvCam.yaw = -0.52; pvCam.pitch = 0.56; }
+  setPreviewMode("3d");
+};
+document.getElementById("pvBtn2d").onclick = () => setPreviewMode("2d");
+document.getElementById("pvBtnBot").onclick = () => {
+  pvCam.yaw = 0.42; pvCam.pitch = -1.08;
+  setPreviewMode("3d");
+};
+document.getElementById("pvBtnReset").onclick = () => {
+  pvCam = { yaw: -0.52, pitch: 0.56, zoom: 1.0 };
+  setPreviewMode("3d");
+};
+{
+  const _pcv = document.getElementById("previewCanvas");
+  _pcv.addEventListener("pointerdown", e => {
+    if (previewMode !== "3d") return;
+    pvDrag = { x: e.clientX, y: e.clientY, yaw: pvCam.yaw, pitch: pvCam.pitch };
+    _pcv.classList.add("dragging");
+    if (_pcv.setPointerCapture) _pcv.setPointerCapture(e.pointerId);
+  });
+  _pcv.addEventListener("pointermove", e => {
+    if (!pvDrag) return;
+    pvCam.yaw = pvDrag.yaw + (e.clientX - pvDrag.x) * 0.012;
+    pvCam.pitch = Math.max(-1.42, Math.min(1.42, pvDrag.pitch + (e.clientY - pvDrag.y) * 0.012));
+    document.getElementById("pvBtn3d")?.classList.toggle("active", pvCam.pitch >= -0.4);
+    document.getElementById("pvBtnBot")?.classList.toggle("active", pvCam.pitch < -0.4);
+    drawPreview();
+  });
+  const _endDrag = () => { pvDrag = null; _pcv.classList.remove("dragging"); };
+  _pcv.addEventListener("pointerup", _endDrag);
+  _pcv.addEventListener("pointercancel", _endDrag);
+  _pcv.addEventListener("wheel", e => {
+    if (previewMode !== "3d") return;
+    e.preventDefault();
+    pvCam.zoom = Math.max(0.55, Math.min(2.2, pvCam.zoom * (e.deltaY > 0 ? 0.92 : 1.08)));
+    drawPreview();
+  }, { passive: false });
+}
 
 document.querySelectorAll(".pitch-chip").forEach(chip => {
   chip.onclick = () => {
@@ -4243,6 +4956,27 @@ document.getElementById("btnLoadStl").onclick = () => {
     }
   });
 })();
+(function initExportBar() {
+  const es = document.getElementById("exportModeSel");
+  const ed = document.getElementById("exportDirInput");
+  if (!es || !ed) return;
+  let lsMode = "", lsDir = "";
+  try { lsMode = localStorage.getItem("gf_export_mode") || ""; lsDir = localStorage.getItem("gf_export_dir") || ""; } catch (e) {}
+  es.value = (INIT_STATE.export_mode && INIT_STATE.export_mode !== "download") ? INIT_STATE.export_mode : (lsMode || INIT_STATE.export_mode || "download");
+  ed.value = INIT_STATE.custom_export_dir || lsDir || "";
+  const syncExp = () => {
+    ed.style.display = (es.value === "custom_dir") ? "block" : "none";
+    try { localStorage.setItem("gf_export_mode", es.value); localStorage.setItem("gf_export_dir", ed.value.trim()); } catch (e) {}
+  };
+  es.onchange = syncExp;
+  ed.oninput = syncExp;
+  syncExp();
+  ["sh_badge_icon","bin_badge_icon","tc_badge_icon","sh_badge_txt","bin_badge_txt","tc_badge_txt","sh_logo_clr","bin_logo_clr","tc_logo_clr"].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener(el.tagName === "BUTTON" ? "click" : "input", () => setTimeout(drawPreview, 20));
+    if (el && el.tagName === "SELECT") el.addEventListener("change", drawPreview);
+  });
+})();
 </script>
 </body>
 </html>"""
@@ -4281,6 +5015,8 @@ class GridfinityStudioController:
             "ui_language": cfg.get("ui_language", "auto"),
             "theme": cfg.get("theme", "auto"),
             "default_pitch_mm": cfg.get("default_pitch_mm", 42.0),
+            "export_mode": cfg.get("export_mode", "download"),
+            "custom_export_dir": cfg.get("custom_export_dir", ""),
         }
         safe_json = json.dumps(init_state, ensure_ascii=False).replace("</", "<\\/")
         return (
@@ -4413,16 +5149,41 @@ class GridfinityStudioController:
             else:
                 raw = export_multicolor_3mf_bytes(parts, group_aligned_assembly=group_asm)
 
+            cfg = GridfinityConfigStore.load(cap)
+            req_mode = str(data.get("export_mode") or "").strip().lower()
+            req_dir = str(data.get("custom_export_dir") or "").strip()
+            export_mode = req_mode if req_mode in ("download", "custom_dir") else str(cfg.get("export_mode", "download") or "download").strip().lower()
+            custom_dir = req_dir if req_dir else str(cfg.get("custom_export_dir", "") or "").strip()
+            saved_path = ""
+            saved_to_disk = False
+            fallback_note = ""
+
+            if export_mode == "custom_dir" and custom_dir:
+                try:
+                    target_dir = os.path.expanduser(custom_dir)
+                    os.makedirs(target_dir, exist_ok=True)
+                    target_path = os.path.join(target_dir, fname)
+                    with open(target_path, "wb") as fh:
+                        fh.write(raw)
+                    saved_path = target_path
+                    saved_to_disk = True
+                except Exception:
+                    fallback_note = " · Folder unavailable, saved via download"
+
             extra_tip = " · Press A (Arrange) in OrcaSlicer for multi-plate" if (studio == "base" and meta.get("tile_count", 1) > 1) else ""
-            msg = f"✅ {fname} ({meta.get('triangles', 0):,} tris · {meta.get('volume_cm3', 0)} cm³){extra_tip}"
+            if saved_to_disk:
+                msg = f"✅ {fname} ({meta.get('triangles', 0):,} tris · {meta.get('volume_cm3', 0)} cm³) → {saved_path}{extra_tip}"
+            else:
+                msg = f"✅ {fname} ({meta.get('triangles', 0):,} tris · {meta.get('volume_cm3', 0)} cm³){fallback_note}{extra_tip}"
             resp: Dict[str, Any] = {
                 "type": "result",
                 "ok": True,
-                "loaded_to_plate": False,
+                "loaded_to_plate": saved_to_disk,
+                "saved_path": saved_path,
                 "filename": fname,
                 "mime": "application/vnd.ms-package.3dmanufacturing-3dmodel+xml" if fmt == "3mf" else "application/octet-stream",
                 "message": msg,
-                "b64_data": base64.b64encode(raw).decode("ascii"),
+                "b64_data": "" if saved_to_disk else base64.b64encode(raw).decode("ascii"),
                 "meta": meta,
             }
             post_fn(json.dumps(resp))
