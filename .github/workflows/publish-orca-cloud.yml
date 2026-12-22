@@ -18,46 +18,58 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
-      - name: Run plugin self-test
+      - name: Run plugin self-test & CI Guards
         run: |
-          python -m pip install --upgrade pip numpy rectpack
+          python -m pip install --upgrade pip numpy shapely
           python -m py_compile "$PLUGIN_FILE"
           python "$PLUGIN_FILE"
-
+          python - << 'PY'
+          import importlib.util, os, re, subprocess
+          pf = os.environ["PLUGIN_FILE"]
+          sz = os.path.getsize(pf)
+          assert sz < 990_000, f"File too large ({sz} B) for Low-risk 1 MB limit!"
+          with open(pf, "r", encoding="utf-8") as f:
+              s = f.read()
+          assert "@orca.plugin" in s
+          for tok in ["subprocess", "os.system", "eval(", "exec(", "urllib", "requests", "http.client", "socket", "ctypes", "shutil"]:
+              assert tok not in s, f"Forbidden token: {tok}" 
+          assert len(re.findall(r'(?<![a-zA-Z0-9_.])open\s*\(', s)) == 0, "Unexpected open() in source" 
+          spec = importlib.util.spec_from_file_location("ci_mod", pf)
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          if hasattr(mod, "get_html"):
+              html = mod.get_html()
+              scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, flags=re.S)
+              if scripts:
+                  with open("/tmp/ci_js.js", "w", encoding="utf-8") as jf:
+                      jf.write("\n".join(scripts))
+                  subprocess.run(["node", "--check", "/tmp/ci_js.js"], check=True)
+          print(f"CI GUARDS PASS: {sz/1024:.1f} KB")
+          PY
       - name: Publish release to Orca Cloud (OIDC)
         env:
           PUBLISH_URL: ${{ vars.ORCA_CLOUD_PUBLISH_URL || secrets.ORCA_CLOUD_PUBLISH_URL }}
         run: |
           set -euo pipefail
-
           if [ -z "${PUBLISH_URL:-}" ]; then
-            echo "Error: Set repository variable ORCA_CLOUD_PUBLISH_URL from Orca Cloud -> GitHub Publishing (OIDC)." >&2
+            echo "Error: Set ORCA_CLOUD_PUBLISH_URL in GitHub Actions Secrets or Variables." >&2
             exit 1
           fi
-
           python - << 'EOF'
-          import json, os, sys
-
+          import json, os
           ref_name = os.environ.get("GITHUB_REF_NAME", "")
           version = ref_name[1:] if ref_name.startswith("v") else ref_name
-
           event_path = os.environ.get("GITHUB_EVENT_PATH", "")
           changelog = ""
           if event_path and os.path.isfile(event_path):
               with open(event_path, "r", encoding="utf-8") as ef:
-                  ev = json.load(ef)
-              changelog = str((ev.get("release") or {}).get("body") or "").strip()[:3900]
-
+                  changelog = str((json.load(ef).get("release") or {}).get("body") or "").strip()[:3900]
           meta_obj = {"version": version}
           if changelog:
               meta_obj["changelog"] = changelog
-
           desc_path = os.environ.get("DESCRIPTION_FILE", "").strip()
           if desc_path and os.path.isfile(desc_path):
               with open(desc_path, "r", encoding="utf-8") as df:
@@ -65,21 +77,13 @@ jobs:
               if 100 <= len(desc_text) <= 10000:
                   meta_obj["description"] = desc_text
                   meta_obj["description_path"] = desc_path
-              else:
-                  print(f"Skipping {desc_path}: length {len(desc_text)} outside 100..10000", file=sys.stderr)
-
           with open("metadata.json", "w", encoding="utf-8") as mf:
               json.dump(meta_obj, mf, ensure_ascii=False)
           EOF
-
-          oidc_token="$(curl -sS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN"             "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=orcacloud" | jq -r .value)"
-
-          status="$(curl -sS -o response.json -w '%{http_code}'             -H "Authorization: Bearer $oidc_token"             -F "metadata=<metadata.json;type=application/json"             -F "files=@$PLUGIN_FILE"             "$PUBLISH_URL")"
-
+          oidc_token="$(curl -sS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=orcacloud" | jq -r .value)"
+          status="$(curl -sS -o response.json -w '%{http_code}' -H "Authorization: Bearer $oidc_token" -F "metadata=<metadata.json;type=application/json" -F "files=@$PLUGIN_FILE" "$PUBLISH_URL")"
           if [ "$status" != "201" ]; then
-            echo "Publish failed with HTTP $status" >&2
             jq -c '.error // .' response.json >&2 || cat response.json >&2
             exit 1
           fi
-
           jq -c --arg status "$status" '{status: $status, version, level: .security.level}' response.json
