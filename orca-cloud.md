@@ -1,8 +1,10 @@
 # Orca Gridfinity Studio
 
-Build watertight, multicolor Gridfinity bins, shadowboards, dovetail drawer baseplates, and battery/SD organizers directly inside OrcaSlicer 2.5+ — 100% offline.
+Design watertight, multicolor Gridfinity bins, photo shadowboards, dovetail drawer baseplates, and battery/SD organizers directly inside OrcaSlicer 2.5+ — 100% offline.
 
 ## Highlights
-- **1-Click Quick Start Recipes**: Jump straight into a 2x2 Efficient Bottom Bin, 1x3 Cullenect Label Bin, AA/AAA Battery Organizer, or Drawer Dovetail Baseplate.
-- **Smart Bins**: Efficient Bottom filament-saver, 45° / Flat / Cullenect label slots, HSW connectors, magnet holes, finger scoops, and stacking lips.
-- **Drawer-to-Bed Auto-Split**: Enter your exact drawer dimensions and automatically split baseplates with dovetail joints nested across build plates via `rectpack`.
+- **Personalize Everything (Text, Icons & Logos/Photos):** Add raised, support-free multicolor text (with full accented character support), workshop icons, or your own uploaded logo/photo to Smart Bins, Battery/SD organizers, Shadowboards, and `.3MF` Labels.
+- **1-Click Quick Start Recipes:** Start immediately with a *2×2 Efficient Bin*, *1×3 Cullenect Label Bin*, *AA/AAA Battery Organizer*, or *Drawer Dovetail Baseplate*.
+- **Smart Bins & Battery/SD Organizers:** Efficient Bottom filament-saver, 45° / Flat / Cullenect label slots, HSW wall connectors, magnet pockets, finger scoops, stacking lips, and precision AA/AAA/18650/CR2032/SD/USB slots.
+- **Drawer-to-Bed Auto-Split Baseplates:** Enter your exact drawer dimensions and automatically split interlocking dovetail baseplates across your printer's build plates.
+- **Seamless AMS / ACE Pro `.3MF` Export:** Zero permission pop-ups — exports directly in memory while preserving your active OrcaSlicer printer and process presets.
