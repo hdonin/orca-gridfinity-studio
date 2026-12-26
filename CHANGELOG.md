@@ -1,5 +1,9 @@
 # Changelog
 
+## [1.2.1] - 2026-12-25
+### Fixed
+- **Windows 11 / OrcaSlicer 2.5.4 Activation Reliability**: Replaced the legacy `rectpack` sdist-only dependency with a built-in pure-Python **MaxRects-BSSF** 2D plate nesting engine. The plugin now depends solely on `numpy` with prebuilt wheels on all platforms.
+
 ## v1.2.0 (2026-12-21)
 - **Interactive 3D Orbit Preview:** Inspect every bin, Shadowboard, Battery/SD organizer, label batch, and baseplate in 3D before exporting — drag to orbit 360°, scroll to zoom, or jump straight to the **Bottom** view to check feet and magnet pockets (thanks to `@TMTYD`, #3).
 - **True Efficient Floor:** Smart Bins with *Efficient Bottom* now drop the interior floor directly into the grid foot cavities (`1.6 mm` without magnets, or `3.2 mm` with safe clearance above `6×2 mm` magnet pockets), cutting filament use by ~34% while adding usable internal depth (`@TMTYD`, #3).

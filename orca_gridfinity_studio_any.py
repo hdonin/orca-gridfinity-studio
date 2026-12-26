@@ -1,17 +1,17 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["numpy", "rectpack"]
+# dependencies = ["numpy"]
 # [tool.orcaslicer.plugin]
 # name = "Orca Gridfinity Studio"
-# description = "100% offline Gridfinity Studio for OrcaSlicer 2.5+: Photo-to-Shadowboard custom tool bins (42mm / 21mm Half-Grid / Custom pitch), Smart Bins with Efficient Bottom, 45° / Flat / Cullenect label slots & HSW connectors, Multicolor .3MF Labels & Batch Plate (AMS/ACE Pro), Drawer-to-Bed Auto-Split Baseplates with rectpack multi-bed nesting & dovetail joints, and Battery (AA/AAA/18650/CR2032) & SD/MicroSD/USB Tech Organizer Bins."
+# description = "100% offline Gridfinity Studio for OrcaSlicer 2.5+: Photo-to-Shadowboard custom tool bins (42mm / 21mm Half-Grid / Custom pitch), Smart Bins with Efficient Bottom, 45° / Flat / Cullenect label slots & HSW connectors, Multicolor .3MF Labels & Batch Plate (AMS/ACE Pro), Drawer-to-Bed Auto-Split Baseplates with MaxRects multi-bed nesting & dovetail joints, and Battery (AA/AAA/18650/CR2032) & SD/MicroSD/USB Tech Organizer Bins."
 # author = "sevenlabs3d"
-# version = "1.2.0"
+# version = "1.2.1"
 # ///
 """
-Orca Gridfinity Studio — v1.2.0 (by sevenlabs3d)
+Orca Gridfinity Studio — v1.2.1 (by sevenlabs3d)
 
 100% Offline Parametric Gridfinity Studio for OrcaSlicer 2.5+.
-Watertight multicolor multi-object .3MF & binary .STL engine with rectpack build-plate nesting.
+Watertight multicolor multi-object .3MF & binary .STL engine with built-in MaxRects build-plate nesting.
 Zero network calls, zero external processes, zero audit popups, strictly Low risk.
 """
 import base64
@@ -39,12 +39,125 @@ try:
 except ImportError:
     np = None
 
-try:
-    from rectpack import newPacker as _new_packer
-except ImportError:
-    _new_packer = None
 
-PLUGIN_VERSION = "1.2.0"
+class _MaxRectsRect:
+    __slots__ = ("x", "y", "width", "height", "rid")
+    def __init__(self, x: float, y: float, width: float, height: float, rid: Any = None) -> None:
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+        self.rid = rid
+
+
+class _MaxRectsBin:
+    """Pure-Python MaxRects-BSSF 2D bin packer (zero external deps)."""
+    def __init__(self, width: float, height: float, rotation: bool = True) -> None:
+        self.width = float(width)
+        self.height = float(height)
+        self.rotation = bool(rotation)
+        self.free_rects: List[Tuple[float, float, float, float]] = [(0.0, 0.0, self.width, self.height)]
+        self.used_rects: List[_MaxRectsRect] = []
+
+    def _find_pos(self, rw: float, rh: float) -> Optional[Tuple[float, float, float, float, float, float]]:
+        best = None
+        best_short = float("inf")
+        best_long = float("inf")
+        for fx, fy, fw, fh in self.free_rects:
+            if rw <= fw + 1e-6 and rh <= fh + 1e-6:
+                ss = min(abs(fw - rw), abs(fh - rh))
+                ls = max(abs(fw - rw), abs(fh - rh))
+                if ss < best_short or (abs(ss - best_short) <= 1e-6 and ls < best_long):
+                    best_short, best_long = ss, ls
+                    best = (fx, fy, rw, rh, ss, ls)
+            if self.rotation and abs(rw - rh) > 1e-6 and rh <= fw + 1e-6 and rw <= fh + 1e-6:
+                ss = min(abs(fw - rh), abs(fh - rw))
+                ls = max(abs(fw - rh), abs(fh - rw))
+                if ss < best_short or (abs(ss - best_short) <= 1e-6 and ls < best_long):
+                    best_short, best_long = ss, ls
+                    best = (fx, fy, rh, rw, ss, ls)
+        return best
+
+    def insert(self, rw: float, rh: float, rid: Any = None) -> bool:
+        pos = self._find_pos(float(rw), float(rh))
+        if pos is None:
+            return False
+        px, py, pw, ph, _, _ = pos
+        self.used_rects.append(_MaxRectsRect(px, py, pw, ph, rid))
+        new_free: List[Tuple[float, float, float, float]] = []
+        for fx, fy, fw, fh in self.free_rects:
+            if px >= fx + fw - 1e-6 or px + pw <= fx + 1e-6 or py >= fy + fh - 1e-6 or py + ph <= fy + 1e-6:
+                new_free.append((fx, fy, fw, fh))
+                continue
+            if px > fx + 1e-6:
+                new_free.append((fx, fy, px - fx, fh))
+            if px + pw < fx + fw - 1e-6:
+                new_free.append((px + pw, fy, (fx + fw) - (px + pw), fh))
+            if py > fy + 1e-6:
+                new_free.append((fx, fy, fw, py - fy))
+            if py + ph < fy + fh - 1e-6:
+                new_free.append((fx, py + ph, fw, (fy + fh) - (py + ph)))
+        pruned: List[Tuple[float, float, float, float]] = []
+        for i, a in enumerate(new_free):
+            ax, ay, aw, ah = a
+            if aw <= 1e-6 or ah <= 1e-6:
+                continue
+            contained = False
+            for j, b in enumerate(new_free):
+                if i == j:
+                    continue
+                bx, by, bw, bh = b
+                if ax >= bx - 1e-6 and ay >= by - 1e-6 and ax + aw <= bx + bw + 1e-6 and ay + ah <= by + bh + 1e-6:
+                    if not (abs(ax - bx) <= 1e-6 and abs(ay - by) <= 1e-6 and abs(aw - bw) <= 1e-6 and abs(ah - bh) <= 1e-6 and i < j):
+                        contained = True
+                        break
+            if not contained:
+                pruned.append(a)
+        self.free_rects = pruned
+        return True
+
+    def __iter__(self):
+        return iter(self.used_rects)
+
+
+class _MaxRectsPacker:
+    """Built-in pure-Python MaxRects-BSSF 2D plate nesting engine."""
+    def __init__(self, rotation: bool = True) -> None:
+        self._rotation = bool(rotation)
+        self._rects: List[Tuple[float, float, Any]] = []
+        self._bins: List[_MaxRectsBin] = []
+
+    def add_rect(self, width: float, height: float, rid: Any = None) -> None:
+        self._rects.append((float(width), float(height), rid))
+
+    def add_bin(self, width: float, height: float, count: int = 1) -> None:
+        for _ in range(max(1, int(count))):
+            self._bins.append(_MaxRectsBin(float(width), float(height), rotation=self._rotation))
+
+    def pack(self) -> None:
+        ordered = sorted(self._rects, key=lambda r: max(r[0], r[1]) * min(r[0], r[1]), reverse=True)
+        for rw, rh, rid in ordered:
+            for abin in self._bins:
+                if abin.insert(rw, rh, rid):
+                    break
+
+    def rect_list(self) -> List[Tuple[int, float, float, float, float, Any]]:
+        out: List[Tuple[int, float, float, float, float, Any]] = []
+        for b_idx, abin in enumerate(self._bins):
+            for r in abin.used_rects:
+                out.append((b_idx, r.x, r.y, r.width, r.height, r.rid))
+        return out
+
+    def __iter__(self):
+        return iter([b for b in self._bins if b.used_rects])
+
+
+def _builtin_new_packer(rotation: bool = True) -> _MaxRectsPacker:
+    return _MaxRectsPacker(rotation=rotation)
+
+_new_packer = _builtin_new_packer
+
+PLUGIN_VERSION = "1.2.1"
 PLUGIN_NAME = "Orca Gridfinity Studio"
 PLUGIN_AUTHOR = "sevenlabs3d"
 
@@ -914,8 +1027,7 @@ def export_multicolor_3mf_bytes(
         zf.writestr("_rels/.rels", rels_xml)
         zf.writestr("3D/3dmodel.model", model_xml)
         zf.writestr("Metadata/model_settings.config", model_settings_xml)
-        if proj_cfg:
-            zf.writestr("Metadata/project_settings.config", proj_cfg)
+        # Printer-preserving .3MF: never write Metadata/project_settings.config
     return buf.getvalue()
 
 
@@ -2300,7 +2412,7 @@ class GridfinityEngine:
             td = float(t["d_mm"]) + (ov if t["has_back_tab"] else 0.0)
             built_tiles.append((idx, t, mb, tw, td))
 
-        # Smart multi-bed 2D auto-nesting via rectpack (rotation=False keeps dovetail alignment)
+        # Smart multi-bed 2D auto-nesting via built-in MaxRects-BSSF (rotation=False keeps dovetail alignment)
         offsets: Dict[int, Tuple[float, float]] = {}
         nest_engine = "grid"
         plates_needed = 1
@@ -2317,7 +2429,7 @@ class GridfinityEngine:
             packer.pack()
             rects = packer.rect_list()
             if len(rects) == len(built_tiles):
-                nest_engine = "rectpack"
+                nest_engine = "maxrects"
                 plates_needed = max(b for b, *_ in rects) + 1
                 plate_stride = bin_w_mm + 24.0
                 for b_idx, rx, ry, _rw, _rh, rid in rects:
@@ -5377,7 +5489,7 @@ def _run_self_test() -> None:
             root = ET.fromstring(zf.read("3D/3dmodel.model"))
             objs = root.findall(".//{http://schemas.microsoft.com/3dmanufacturing/core/2015/02}object")
             assert len(objs) == bp_plan["tile_count"]
-        assert bp_plan.get("plates_needed", 0) >= 1 and bp_plan.get("nest_engine") in ("rectpack", "grid")
+        assert bp_plan.get("plates_needed", 0) >= 1 and bp_plan.get("nest_engine") in ("maxrects", "grid")
         print(f"4. [PASS] Auto-Split Baseplate [{int(pitch)}mm] 480x360mm -> {bp_plan['tiles_x']}x{bp_plan['tiles_y']} ({bp_plan['tile_count']} tiles | {bp_plan['nest_engine']} | {bp_plan['plates_needed']} plate(s))")
 
     # 4b. Studio 5: Battery (AA+AAA) & SD/MicroSD/USB Organizer Bins

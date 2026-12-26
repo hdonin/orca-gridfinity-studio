@@ -8,3 +8,11 @@ Design watertight, multicolor Gridfinity bins, photo shadowboards, dovetail draw
 - **Smart Bins & Battery/SD Organizers:** Efficient Bottom filament-saver, 45° / Flat / Cullenect label slots, HSW wall connectors, magnet pockets, finger scoops, stacking lips, and precision AA/AAA/18650/CR2032/SD/USB slots.
 - **Drawer-to-Bed Auto-Split Baseplates:** Enter your exact drawer dimensions and automatically split interlocking dovetail baseplates across your printer's build plates.
 - **Seamless AMS / ACE Pro `.3MF` Export:** Zero permission pop-ups — exports directly in memory while preserving your active OrcaSlicer printer and process presets.
+
+---
+
+## Support SevenLabs 3D
+
+All SevenLabs 3D plugins and 2K texture packs for OrcaSlicer are 100% free, open-source, and offline. If this plugin saved you time or improved your prints, consider buying me a coffee on Ko-fi:
+
+[![Support SevenLabs 3D on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/sevenlabs3d) — https://ko-fi.com/sevenlabs3d
